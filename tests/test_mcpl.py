@@ -451,3 +451,66 @@ async def test_listener_waits_for_the_config_file(
     config.write_text(json.dumps({"homeserver": "http://127.0.0.1:9", "user_id": "@u:x"}))
     loaded = await runner._wait_for_config(timeout=1)  # noqa: SLF001
     assert loaded.user_id == "@u:x"
+
+
+async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
+    tmp_path: Path,
+) -> None:
+    from nio import UnknownAccountDataEvent  # noqa: PLC0415
+    from nio.rooms import MatrixRoom  # noqa: PLC0415
+
+    from matrix_mcp.config import MatrixMCPConfig  # noqa: PLC0415
+    from matrix_mcp.mcpl.incoming import channel_id  # noqa: PLC0415
+
+    class _Crypto:
+        store_path = tmp_path / "e2ee-x"
+
+    config = MatrixMCPConfig(
+        homeserver="http://127.0.0.1:9", user_id=ME.user_id, device_id="D", access_token="t"
+    )
+    connection = _FakeConnection()
+    grant = Grant()
+    grant.assume_legacy()
+    listener = MatrixListener(
+        config, ListenerSettings(), cast("Any", connection), grant, cast("Any", _Crypto())
+    )
+    started = MatrixRoom("!started:example.org", ME.user_id)
+    started.add_member(ME.user_id, "Agent", None)
+    team = MatrixRoom("!team:example.org", ME.user_id)
+    team.add_member(ME.user_id, "Agent", None)
+    team.name = "Team"
+    client = type("C", (), {"rooms": {started.room_id: started, team.room_id: team}})()
+    listener._refresh_rooms({started.room_id, team.room_id}, cast("Any", client))  # noqa: SLF001
+    await listener._register_all()  # noqa: SLF001
+    assert listener.announced[channel_id(started.room_id)]["metadata"]["kind"] == "room"
+
+    # The agent started a chat with Alice: the account's m.direct map lists it.
+    response = type(
+        "R",
+        (),
+        {
+            "account_data_events": [
+                UnknownAccountDataEvent(
+                    "m.direct", {"@alice:example.org": [started.room_id], "@x:y": "bad"}
+                )
+            ]
+        },
+    )()
+    changed = listener._note_direct_rooms(cast("Any", response))  # noqa: SLF001
+    assert changed == {started.room_id}
+    assert listener._note_direct_rooms(cast("Any", response)) == set()  # noqa: SLF001
+    started.add_member("@alice:example.org", "Alice", None)
+    team.name = "Team notes"
+    listener._refresh_rooms(changed | {team.room_id}, cast("Any", client))  # noqa: SLF001
+    connection.calls.clear()
+    await listener._announce_updates()  # noqa: SLF001
+    [(method, params)] = connection.calls
+    assert method == "channels/changed"
+    updated = {c["id"]: c for c in params["updated"]}
+    assert updated[channel_id(started.room_id)]["metadata"]["kind"] == "dm"
+    assert updated[channel_id(started.room_id)]["label"] == "Alice"
+    assert updated[channel_id(team.room_id)]["label"] == "Team notes"
+    # Nothing changed since: nothing is sent.
+    connection.calls.clear()
+    await listener._announce_updates()  # noqa: SLF001
+    assert connection.calls == []

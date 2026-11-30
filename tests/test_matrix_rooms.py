@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestServer
 from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.e2ee import DecryptedEvent
 from matrix_mcp.matrix_http import MatrixHTTP
-from matrix_mcp.matrix_rooms import MatrixRooms
+from matrix_mcp.matrix_rooms import CreatedRoom, MatrixRooms, SpaceChildResult
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -65,10 +65,9 @@ async def test_create_room_is_private(matrix: tuple[MatrixRooms, RoomEndpoint]) 
         {"room_id": "!created:example.com"},
         200,
     )
-    assert await rooms.create(name="Planning", invite=["@bob:example.com"]) == (
-        "!created:example.com"
-    )
-    request = endpoint.requests[-1]
+    created = await rooms.create(name="Planning", invite=["@bob:example.com"])
+    assert created == CreatedRoom(room_id="!created:example.com", encrypted=False)
+    request = next(r for r in endpoint.requests if r["method"] == "POST")
     assert request["body"] == {
         "visibility": "private",
         "preset": "private_chat",
@@ -1046,3 +1045,289 @@ async def test_snapshots_never_repeat_a_sync_request(
     first.pop("presence")
     second.pop("presence")
     assert first == second
+
+
+SPACE = "!space:example.com"
+SPACE_PATH = f"/_matrix/client/v3/rooms/{SPACE}"
+CREATED = "!created:example.com"
+CREATED_PATH = f"/_matrix/client/v3/rooms/{CREATED}"
+
+
+def _created(endpoint: RoomEndpoint, *, version: str = "12") -> None:
+    endpoint.responses[("POST", "/_matrix/client/v3/createRoom")] = ({"room_id": CREATED}, 200)
+    endpoint.responses[("GET", "/_matrix/client/v3/capabilities")] = (
+        {"capabilities": {"m.room_versions": {"default": version, "available": {}}}},
+        200,
+    )
+
+
+def _create_body(endpoint: RoomEndpoint) -> dict[str, Any]:
+    return next(
+        r["body"]
+        for r in endpoint.requests
+        if r["method"] == "POST" and r["path"].endswith("/createRoom")
+    )
+
+
+async def test_create_encrypted_room_adds_encryption_and_reports_it(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    endpoint.responses[("GET", f"{CREATED_PATH}/state/m.room.encryption")] = (
+        {"algorithm": "m.megolm.v1.aes-sha2"},
+        200,
+    )
+    created = await rooms.create(name="Secret", encrypted=True)
+    assert created.encrypted is True
+    body = _create_body(endpoint)
+    assert body["preset"] == "private_chat"
+    assert body["initial_state"] == [
+        {
+            "type": "m.room.encryption",
+            "state_key": "",
+            "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+        }
+    ]
+
+
+async def test_create_unencrypted_room_stays_invite_only(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    created = await rooms.create(name="Plain", encrypted=False)
+    assert created.encrypted is False
+    body = _create_body(endpoint)
+    # The private preset would be encrypted by servers that encrypt every private room.
+    assert body["preset"] == "public_chat"
+    assert body["visibility"] == "private"
+    state = {e["type"]: e["content"] for e in body["initial_state"]}
+    assert state == {
+        "m.room.join_rules": {"join_rule": "invite"},
+        "m.room.history_visibility": {"history_visibility": "shared"},
+        "m.room.guest_access": {"guest_access": "forbidden"},
+    }
+
+
+async def test_create_space_is_an_unencrypted_space(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    await rooms.create(name="Team", space=True)
+    body = _create_body(endpoint)
+    assert body["creation_content"] == {"type": "m.space"}
+    assert body["preset"] == "public_chat"
+    assert {e["type"] for e in body["initial_state"]} >= {"m.room.join_rules"}
+    with pytest.raises(ValueError, match="cannot be encrypted"):
+        await rooms.create(name="Team", space=True, encrypted=True)
+
+
+async def test_owners_become_creators_from_room_version_12(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint, version="12")
+    created = await rooms.create(
+        name="Shared", owners=["@bob:example.com", "@alice:example.com", "@bob:example.com"]
+    )
+    # The connected user is a creator already; duplicates collapse.
+    assert created.owners == ["@bob:example.com"]
+    body = _create_body(endpoint)
+    assert body["creation_content"] == {"additional_creators": ["@bob:example.com"]}
+    assert "power_level_content_override" not in body
+
+
+async def test_owners_get_the_creators_power_before_room_version_12(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint, version="11")
+    await rooms.create(name="Shared", owners=["@bob:example.com"])
+    body = _create_body(endpoint)
+    assert "creation_content" not in body
+    assert body["power_level_content_override"] == {
+        "users": {"@alice:example.com": 100, "@bob:example.com": 100}
+    }
+
+
+async def test_invalid_owner_does_not_create_room(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    with pytest.raises(ValueError, match="Invalid Matrix"):
+        await rooms.create(name="Shared", owners=["bob"])
+    assert not endpoint.requests
+
+
+def _space_state(level: int, *, creator: str = "@carol:example.com") -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": creator,
+            "content": {"room_version": "12", "type": "m.space"},
+        },
+        {
+            "type": "m.room.power_levels",
+            "state_key": "",
+            "sender": creator,
+            "content": {"users": {"@alice:example.com": level}, "state_default": 50},
+        },
+    ]
+
+
+async def test_create_room_in_a_space_links_both_ways_and_restricts_joins(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    endpoint.responses[("GET", f"{SPACE_PATH}/state")] = (_space_state(50), 200)
+    endpoint.responses[("PUT", f"{SPACE_PATH}/state/m.space.child/{CREATED}")] = (
+        {"event_id": "$child"},
+        200,
+    )
+    created = await rooms.create(name="Topic", parent_space_id=SPACE)
+    assert created.space_id == SPACE
+    body = _create_body(endpoint)
+    state = {(e["type"], e["state_key"]): e["content"] for e in body["initial_state"]}
+    assert state[("m.room.join_rules", "")] == {
+        "join_rule": "restricted",
+        "allow": [{"type": "m.room_membership", "room_id": SPACE}],
+    }
+    assert state[("m.space.parent", SPACE)] == {"via": ["example.com"], "canonical": True}
+    child = next(r for r in endpoint.requests if r["method"] == "PUT")
+    assert child["body"] == {"via": ["example.com"], "suggested": False}
+
+
+async def test_create_room_in_a_space_without_permission_creates_nothing(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    endpoint.responses[("GET", f"{SPACE_PATH}/state")] = (_space_state(0), 200)
+    with pytest.raises(ValueError, match="may not add rooms"):
+        await rooms.create(name="Topic", parent_space_id=SPACE)
+    assert not any(r["method"] == "POST" for r in endpoint.requests)
+
+
+async def test_a_room_version_12_creator_may_change_its_space(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    _created(endpoint)
+    # Creators are not listed in the power levels from room version 12 on.
+    endpoint.responses[("GET", f"{SPACE_PATH}/state")] = (
+        _space_state(0, creator="@alice:example.com"),
+        200,
+    )
+    endpoint.responses[("PUT", f"{SPACE_PATH}/state/m.space.child/{CREATED}")] = (
+        {"event_id": "$child"},
+        200,
+    )
+    assert (await rooms.create(name="Topic", parent_space_id=SPACE)).space_id == SPACE
+
+
+async def test_add_space_child_links_back_where_permitted(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("PUT", f"{SPACE_PATH}/state/m.space.child/{ROOM}")] = (
+        {"event_id": "$child"},
+        200,
+    )
+    endpoint.responses[("PUT", f"{ROOM_PATH}/state/m.space.parent/{SPACE}")] = (
+        {"errcode": "M_FORBIDDEN"},
+        403,
+    )
+    result = await rooms.add_space_child(SPACE, ROOM, suggested=True, order="b")
+    assert result == SpaceChildResult(space_id=SPACE, room_id=ROOM, parent_link=False)
+    child, parent = endpoint.requests
+    assert child["body"] == {"via": ["example.com"], "suggested": True, "order": "b"}
+    assert parent["body"] == {"via": ["example.com"], "canonical": True}
+
+
+async def test_add_space_child_refuses_bad_input(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    with pytest.raises(ValueError, match="cannot contain itself"):
+        await rooms.add_space_child(SPACE, SPACE)
+    with pytest.raises(ValueError, match="printable ASCII"):
+        await rooms.add_space_child(SPACE, ROOM, order="\u00e4")
+    assert not endpoint.requests
+
+
+async def test_add_space_child_fails_without_permission_on_the_space(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("PUT", f"{SPACE_PATH}/state/m.space.child/{ROOM}")] = (
+        {"errcode": "M_FORBIDDEN"},
+        403,
+    )
+    with pytest.raises(RuntimeError, match="403"):
+        await rooms.add_space_child(SPACE, ROOM)
+    assert len(endpoint.requests) == 1
+
+
+async def test_remove_space_child_empties_both_links(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("PUT", f"{SPACE_PATH}/state/m.space.child/{ROOM}")] = (
+        {"event_id": "$child"},
+        200,
+    )
+    endpoint.responses[("PUT", f"{ROOM_PATH}/state/m.space.parent/{SPACE}")] = (
+        {"event_id": "$parent"},
+        200,
+    )
+    result = await rooms.remove_space_child(SPACE, ROOM)
+    assert result.parent_link is True
+    assert [r["body"] for r in endpoint.requests] == [{}, {}]
+
+
+async def test_space_children_lists_state_with_names_where_visible(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    state = [
+        *_space_state(50),
+        {
+            "type": "m.space.child",
+            "state_key": "!b:example.com",
+            "content": {"via": ["example.com"], "order": "2"},
+        },
+        {
+            "type": "m.space.child",
+            "state_key": "!a:example.com",
+            "content": {"via": ["example.com"], "suggested": True, "order": "1"},
+        },
+        # Removed: no via.
+        {"type": "m.space.child", "state_key": "!gone:example.com", "content": {}},
+        {"type": "m.space.child", "state_key": "!hidden:example.com", "content": {"via": ["x"]}},
+    ]
+    endpoint.responses[("GET", f"{SPACE_PATH}/state")] = (state, 200)
+    endpoint.responses[("GET", f"/_matrix/client/v1/rooms/{SPACE}/hierarchy")] = (
+        {
+            "rooms": [
+                {"room_id": SPACE, "name": "Team", "room_type": "m.space"},
+                {"room_id": "!a:example.com", "name": "Alpha", "topic": "first"},
+                {"room_id": "!b:example.com", "name": "Beta"},
+            ]
+        },
+        200,
+    )
+    endpoint.responses[("GET", "/_matrix/client/v3/joined_rooms")] = (
+        {"joined_rooms": [SPACE, "!a:example.com"]},
+        200,
+    )
+    listing = await rooms.space_children(SPACE)
+    assert [(c.room_id, c.name, c.suggested, c.joined) for c in listing.children] == [
+        ("!a:example.com", "Alpha", True, True),
+        ("!b:example.com", "Beta", False, False),
+        ("!hidden:example.com", None, False, False),
+    ]

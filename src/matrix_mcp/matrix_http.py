@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -92,6 +92,35 @@ class MatrixHTTP:
         headers: dict[str, str] | None = None,
         params: dict[str, str | int] | None = None,
     ) -> dict[str, Any]:
+        result = await self._request(
+            method, path, body=body, content=content, headers=headers, params=params, array=False
+        )
+        return cast("dict[str, Any]", result)
+
+    async def json_list(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+    ) -> list[Any]:
+        """A request whose successful answer is a JSON array, such as a room's full state."""
+        result = await self._request(
+            method, path, body=None, content=None, headers=None, params=params, array=True
+        )
+        return cast("list[Any]", result)
+
+    async def _request(  # noqa: PLR0913
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None,
+        content: bytes | None,
+        headers: dict[str, str] | None,
+        params: dict[str, str | int] | None,
+        array: bool,
+    ) -> dict[str, Any] | list[Any]:
         if not path.startswith("/"):
             msg = "Matrix API path must start with '/'"
             raise ValueError(msg)
@@ -125,7 +154,9 @@ class MatrixHTTP:
                     msg = "Matrix API request failed before receiving a response"
                     raise RuntimeError(msg) from exc
 
-                payload = _response_payload(response, response_content)
+                payload = _response_payload(response, response_content, array=array)
+                if isinstance(payload, list):
+                    return payload
                 errcode = _safe_errcode(payload.get("errcode"))
                 if await retry_rate_limited(
                     response,
@@ -256,7 +287,19 @@ def _json_object(content: bytes) -> dict[str, Any]:
     return payload
 
 
-def _response_payload(response: httpx.Response, content: bytes) -> dict[str, Any]:
+def _response_payload(
+    response: httpx.Response, content: bytes, *, array: bool = False
+) -> dict[str, Any] | list[Any]:
+    if array and not response.is_error:
+        try:
+            payload = json.loads(content)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = "Matrix API returned an invalid JSON array"
+            raise RuntimeError(msg) from exc
+        if not isinstance(payload, list):
+            msg = "Matrix API returned an invalid JSON array"
+            raise RuntimeError(msg)
+        return payload
     try:
         return _json_object(content)
     except RuntimeError as exc:

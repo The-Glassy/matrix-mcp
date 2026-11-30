@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from fastmcp import FastMCP  # noqa: TC002 - FastMCP resolves tool annotations at runtime.
@@ -24,10 +25,13 @@ from matrix_mcp.matrix_media import (
 )
 from matrix_mcp.matrix_moderation import MatrixModeration, PinnedEvents, PowerLevels  # noqa: TC001
 from matrix_mcp.matrix_rooms import (  # noqa: TC001
+    CreatedRoom,
     DirectRoom,
     InvitationPage,
     MatrixRooms,
     ReceiptList,
+    SpaceChildren,
+    SpaceChildResult,
     SpaceHierarchy,
     UnreadPage,
 )
@@ -35,6 +39,17 @@ from matrix_mcp.matrix_rooms import (  # noqa: TC001
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
+
+
+ROOM_OWNERS_ENV = "MATRIX_MCP_ROOM_OWNERS"
+
+
+def room_owners() -> list[str]:
+    """Users who get the same control as the connected user over the rooms it creates.
+
+    Comma-separated Matrix IDs in MATRIX_MCP_ROOM_OWNERS; set by the operator, not a tool.
+    """
+    return [item.strip() for item in os.environ.get(ROOM_OWNERS_ENV, "").split(",") if item.strip()]
 
 
 class ConversationClient(Protocol):
@@ -320,11 +335,75 @@ class ConversationTools:
         name: str | None = None,
         topic: str | None = None,
         invite: Annotated[list[UserID] | None, Field(max_length=100)] = None,
-    ) -> RoomActionResult:
-        """Create a private room only when the user explicitly requests one."""
+        encrypted: bool | None = None,  # noqa: FBT001 - MCP exposes a named flag.
+        space_id: RoomID | None = None,
+    ) -> CreatedRoom:
+        """Create a private room only when the user explicitly requests one.
+
+        encrypted: true for end-to-end encryption, false for none, omit for the homeserver's
+        default (the result says which). space_id adds the room to that space, where its
+        members may join it. Users configured as room owners get the same control as you.
+        """
         async with self.client() as client:
-            result = await client.rooms.create(name=name, topic=topic, invite=invite)
-        return RoomActionResult(room_id=result)
+            return await client.rooms.create(
+                name=name,
+                topic=topic,
+                invite=invite,
+                encrypted=encrypted,
+                owners=room_owners(),
+                parent_space_id=space_id,
+            )
+
+    async def matrix_create_space(
+        self,
+        name: str,
+        topic: str | None = None,
+        invite: Annotated[list[UserID] | None, Field(max_length=100)] = None,
+        parent_space_id: RoomID | None = None,
+    ) -> CreatedRoom:
+        """Create a private space (a group of rooms) only when the user explicitly requests one.
+
+        Spaces are never encrypted; the rooms in them can be. parent_space_id nests it in
+        another space. Users configured as room owners get the same control as you.
+        """
+        async with self.client() as client:
+            return await client.rooms.create(
+                name=name,
+                topic=topic,
+                invite=invite,
+                owners=room_owners(),
+                space=True,
+                parent_space_id=parent_space_id,
+            )
+
+    async def matrix_add_space_child(
+        self,
+        space_id: RoomID,
+        room_id: RoomID,
+        suggested: bool = False,  # noqa: FBT001, FBT002 - MCP exposes a named flag.
+        order: Annotated[str | None, Field(min_length=1, max_length=50)] = None,
+    ) -> SpaceChildResult:
+        """Add a room (or a space) to a space only when explicitly requested.
+
+        Needs permission to change the space. suggested highlights the room to members;
+        order (short ASCII text) sorts the space's rooms.
+        """
+        async with self.client() as client:
+            return await client.rooms.add_space_child(
+                space_id, room_id, suggested=suggested, order=order
+            )
+
+    async def matrix_remove_space_child(
+        self, space_id: RoomID, room_id: RoomID
+    ) -> SpaceChildResult:
+        """Remove a room from a space only when explicitly requested; the room itself stays."""
+        async with self.client() as client:
+            return await client.rooms.remove_space_child(space_id, room_id)
+
+    async def matrix_list_space_children(self, space_id: RoomID) -> SpaceChildren:
+        """List every room in a joined space, including ones you have not joined."""
+        async with self.client() as client:
+            return await client.rooms.space_children(space_id)
 
     async def matrix_create_dm(
         self,
@@ -506,6 +585,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_get_reactions",
         "matrix_get_read_receipts",
         "matrix_get_space_hierarchy",
+        "matrix_list_space_children",
         "matrix_get_power_levels",
         "matrix_list_invitations",
         "matrix_get_unread",
@@ -520,13 +600,16 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_unban_user",
         "matrix_leave_room",
         "matrix_set_power_level",
+        "matrix_add_space_child",
     }
     nondestructive = (
         "matrix_reply",
         "matrix_react",
         "matrix_join_room",
         "matrix_create_room",
+        "matrix_create_space",
         "matrix_create_dm",
+        "matrix_add_space_child",
         "matrix_mark_read",
         "matrix_upload_media",
         "matrix_send_media",
@@ -551,6 +634,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_kick_user",
         "matrix_ban_user",
         "matrix_set_power_level",
+        "matrix_remove_space_child",
     ):
         server.tool(
             getattr(tools, name),

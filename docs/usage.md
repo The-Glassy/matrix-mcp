@@ -10,7 +10,7 @@ Unless a section says otherwise, the same tools are available in local stdio mod
 
 | Area | Tools |
 | --- | --- |
-| [Session and rooms](#session-and-rooms) | `matrix_whoami`, `matrix_list_rooms`, `matrix_get_room_info`, `matrix_set_room_name`, `matrix_set_room_topic`, `matrix_set_room_avatar`, `matrix_get_space_hierarchy` |
+| [Session and rooms](#session-and-rooms) | `matrix_whoami`, `matrix_list_rooms`, `matrix_get_room_info`, `matrix_set_room_name`, `matrix_set_room_topic`, `matrix_set_room_avatar`, `matrix_get_space_hierarchy`, `matrix_list_space_children`, `matrix_create_space`, `matrix_add_space_child`, `matrix_remove_space_child` |
 | [Reading](#reading) | `matrix_read_room_recent`, `matrix_read_thread`, `matrix_list_threads`, `matrix_read_history`, `matrix_get_event_context`, `matrix_search_messages`, `matrix_get_reactions`, `matrix_get_read_receipts` |
 | [Writing](#writing) | `matrix_send_message`, `matrix_reply`, `matrix_react`, `matrix_edit_message`, `matrix_redact_event`, `matrix_pin_message`, `matrix_unpin_message` |
 | [Membership](#membership) | `matrix_list_room_members`, `matrix_search_users`, `matrix_invite_user`, `matrix_list_invitations`, `matrix_join_room`, `matrix_leave_room`, `matrix_create_room`, `matrix_create_dm` |
@@ -91,6 +91,8 @@ Each setter changes one field and returns its Matrix event ID.
 Pass an empty string to clear a name, topic, or avatar.
 Room permissions apply normally; permission failures are returned as tool errors.
 Avatars use existing `mxc://` media URIs; see [Media](#media) to upload one.
+In local mode, `matrix_set_room_avatar(room_id=..., file_path="logo.png")` uploads a PNG, JPEG, GIF or WebP image (at most 5 MiB) and sets it in one step.
+Avatars are never encrypted, even in encrypted rooms.
 
 ### Spaces
 
@@ -103,6 +105,19 @@ Lists the space itself and the rooms and subspaces inside it, up to `max_depth` 
 Each entry has its name, topic, alias, `room_type`, `joined_member_count`, `join_rule`, its `children`, and whether the connected user has `joined` it.
 Rooms that another server describes invalidly are left out and counted in `skipped`.
 Join a listed room with `matrix_join_room`.
+
+```text
+matrix_list_space_children(space_id="!space:example.com")
+matrix_create_space(name="Projects", topic="Everything we build", invite=["@bob:example.com"])
+matrix_add_space_child(space_id="!space:example.com", room_id="!room:example.com", suggested=true, order="a")
+matrix_remove_space_child(space_id="!space:example.com", room_id="!room:example.com")
+```
+
+`matrix_list_space_children` reads a joined space's own list, so it also shows rooms the hierarchy hides (private rooms you have not joined), with `suggested`, `order` and whether you have `joined` each.
+`matrix_create_space` creates a private, invite-only space; spaces are never encrypted.
+Adding or removing a room changes the space's `m.space.child` entry, which needs permission in the space.
+The room's own `m.space.parent` link is written too where you may change the room; `parent_link` says whether it was.
+Removing a room from a space leaves the room itself.
 
 ## Reading
 
@@ -291,8 +306,19 @@ matrix_create_room(name="Project planning", invite=["@bob:example.com"])
 
 Joining an invited room accepts its invitation; leaving an invited room declines it.
 Invitation pages return `next_offset`; each page reflects a new filtered sync snapshot.
-New rooms use the private-chat preset, are not published in the public directory, and do not enable encryption.
+```text
+matrix_create_room(name="Notes", encrypted=true, space_id="!space:example.com")
+matrix_create_room(name="Plain", encrypted=false)
+```
+
+New rooms are invite-only and not published in the public directory.
+`encrypted=true` enables end-to-end encryption; `encrypted=false` makes an unencrypted room (with the public-chat preset turned invite-only, because some homeservers encrypt every private-chat room); omitted, the homeserver's default applies.
+The result's `encrypted` says what the room got.
+With `space_id`, the room is added to that space and its members may join it without an invitation; without permission in the space, nothing is created.
 Other members still need to accept their invitations.
+
+Set `MATRIX_MCP_ROOM_OWNERS` (comma-separated user IDs) to give people the same control as the connected user over every room and space it creates: from room version 12 they become additional creators, before that they get power level 100.
+This is the operator's setting, not a tool parameter, so a conversation cannot hand rooms to someone else.
 
 ### Direct Chats
 

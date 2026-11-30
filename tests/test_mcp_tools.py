@@ -6,9 +6,12 @@ import pytest
 from fastmcp import Client
 
 from matrix_mcp.matrix_client import MatrixEvent, MatrixRoom
+from matrix_mcp.matrix_media import UploadedMedia
 from matrix_mcp.mcp_server import MatrixMCPTools, create_mcp_server
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from matrix_mcp.mcp_server import MatrixMCPClient
 
 
@@ -242,3 +245,64 @@ async def test_file_send_rejects_mentions_before_creating_client() -> None:
         )
 
     assert not created
+
+
+class FakeAvatarMedia:
+    def __init__(self) -> None:
+        self.uploads: list[tuple[bytes, str, str]] = []
+
+    async def upload_bytes(self, data: bytes, filename: str, *, content_type: str) -> UploadedMedia:
+        self.uploads.append((data, filename, content_type))
+        return UploadedMedia(
+            content_uri="mxc://example.com/avatar",
+            filename=filename,
+            content_type=content_type,
+            size=len(data),
+        )
+
+
+class FakeAvatarClient(FakeMatrixClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.media = FakeAvatarMedia()
+        self.avatars: list[tuple[str | int, str]] = []
+
+    async def set_room_avatar(self, room_id: str | int, avatar_url: str) -> str:
+        self.avatars.append((room_id, avatar_url))
+        return "$avatar"
+
+
+@pytest.mark.asyncio
+async def test_room_avatar_from_a_local_image_is_uploaded_then_set(tmp_path: Path) -> None:
+    matrix = FakeAvatarClient()
+    tools = MatrixMCPTools(client_factory=lambda: cast("MatrixMCPClient", matrix))
+    image = tmp_path / "Logo.PNG"
+    image.write_bytes(b"\x89PNG fake")
+
+    assert await tools.matrix_set_room_avatar("!mind:example.com", file_path=str(image)) == {
+        "event_id": "$avatar"
+    }
+    assert matrix.media.uploads == [(b"\x89PNG fake", "Logo.PNG", "image/png")]
+    assert matrix.avatars == [("!mind:example.com", "mxc://example.com/avatar")]
+
+
+@pytest.mark.asyncio
+async def test_room_avatar_refuses_ambiguous_or_unsuitable_input(tmp_path: Path) -> None:
+    matrix = FakeAvatarClient()
+    tools = MatrixMCPTools(client_factory=lambda: cast("MatrixMCPClient", matrix))
+    with pytest.raises(ValueError, match="exactly one"):
+        await tools.matrix_set_room_avatar("!mind:example.com")
+    with pytest.raises(ValueError, match="exactly one"):
+        await tools.matrix_set_room_avatar(
+            "!mind:example.com", "mxc://a/b", str(tmp_path / "a.png")
+        )
+    with pytest.raises(ValueError, match=r"\.png"):
+        await tools.matrix_set_room_avatar("!mind:example.com", file_path=str(tmp_path / "a.txt"))
+    with pytest.raises(ValueError, match="Cannot read"):
+        await tools.matrix_set_room_avatar("!mind:example.com", file_path=str(tmp_path / "no.png"))
+    big = tmp_path / "big.jpg"
+    big.write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="at most 5 MiB"):
+        await tools.matrix_set_room_avatar("!mind:example.com", file_path=str(big))
+    assert matrix.media.uploads == []
+    assert matrix.avatars == []

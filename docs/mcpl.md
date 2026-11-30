@@ -7,7 +7,10 @@ nothing else.
 With an MCPL host that grants the feature set `matrix.messaging`:
 
 - Every joined room (spaces excepted) is registered as the channel `matrix:<room id>`. Direct
-  rooms are marked `kind: dm`.
+  rooms are marked `kind: dm`: rooms joined from a direct invitation, and rooms in the account's
+  `m.direct` list (such as a chat started with `matrix_create_dm`). Rooms joined later, including
+  ones the agent creates, are added with `channels/changed`; a rename, a room becoming direct, or
+  a change of encryption is sent as an `updated` descriptor.
 - New messages arrive as `channels/incoming`, decrypted, with a speaker header that carries the
   event ID (`Name (@user:server) [message_id $event]: text`), the replied-to message, and the
   thread. Edits, reactions to our own messages, and deletions of delivered messages arrive too.
@@ -56,6 +59,7 @@ baseline: earlier history is not delivered.
 | `MATRIX_MCPL_ATTACHMENT_MAX_BYTES` | Size cap for saved attachments (default 25 MiB) |
 | `MATRIX_MCPL_INLINE_IMAGE_MAX_BYTES` | Largest image inlined for the model (default 3.5 MB) |
 | `MATRIX_MCPL_BOT_USERS` | Regex (full match) of user IDs tagged `chat:from-bot` |
+| `MATRIX_MCP_ROOM_OWNERS` | Comma-separated user IDs who co-own the rooms and spaces the agent creates ([usage](usage.md#join-leave-and-create-rooms)) |
 | `MATRIX_MCPL_TRANSCRIBE_URL` | OpenAI-compatible base URL (`…/v1`) for voice transcription |
 | `MATRIX_MCPL_TRANSCRIBE_MODEL` / `_TIMEOUT` / `_PROMPT_FILE` | Model, seconds, vocabulary prompt |
 | `MATRIX_MCP_LOG_LEVEL` | Level of this package's stderr log (default `INFO`) |
@@ -73,3 +77,8 @@ baseline: earlier history is not delivered.
 token registration (like `tests/test_e2ee_live.py`): it drives the server as an MCPL host over
 stdio while a second encrypted client plays the person, and covers the encrypted round trip,
 replies, reactions, edits, threads, attachments, voice, typing, cross-signing and a restart.
+`tests/test_rooms_live.py` uses the same host: the agent creates a space and an encrypted and an
+unencrypted room in it, writes before the person has joined, renames a room (the channel follows),
+sets an avatar from a file, starts a direct chat (a `kind: dm` channel), removes a room from the
+space, and is refused on a space it may not change. Point it at a homeserver that encrypts private
+rooms by default, as real ones do.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Protocol
 
 from fastmcp import FastMCP
@@ -21,11 +23,13 @@ from matrix_mcp.matrix_client import (
     MatrixUserSearch,
     RoomSort,
 )
+from matrix_mcp.matrix_media import MAX_MEDIA_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from matrix_mcp.hosted_server import HostedMatrixTools
+    from matrix_mcp.matrix_media import UploadedMedia
 
 
 class MatrixMCPClient(ConversationClient, Protocol):
@@ -145,9 +149,24 @@ class MatrixMCPTools:
         async with self._client() as client:
             return {"event_id": await client.set_room_topic(room_id, topic)}
 
-    async def matrix_set_room_avatar(self, room_id: str | int, avatar_url: str) -> dict[str, str]:
-        """Set a room avatar from an existing mxc:// media URI, or clear it with an empty string."""
+    async def matrix_set_room_avatar(
+        self,
+        room_id: str | int,
+        avatar_url: str | None = None,
+        file_path: str | None = None,
+    ) -> dict[str, str]:
+        """Set a room avatar from an mxc:// media URI or a local image file (file_path).
+
+        An empty avatar_url clears it. Avatars are never encrypted: the image is uploaded
+        to the homeserver as it is (PNG, JPEG, GIF or WebP, at most 5 MiB).
+        """
+        if (avatar_url is None) == (file_path is None):
+            msg = "Pass exactly one of avatar_url and file_path"
+            raise ValueError(msg)
         async with self._client() as client:
+            if file_path is not None:
+                avatar_url = (await upload_image(client, file_path)).content_uri
+            assert avatar_url is not None  # noqa: S101 - Checked above.
             return {"event_id": await client.set_room_avatar(room_id, avatar_url)}
 
     async def matrix_get_profile(self, user_id: str | None = None) -> MatrixProfile:
@@ -236,6 +255,39 @@ class MatrixMCPTools:
                 mentions=mentions,
             )
         return {"event_id": event_id}
+
+
+AVATAR_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+async def upload_image(client: MatrixMCPClient, file_path: str) -> UploadedMedia:
+    """Upload a local image file unencrypted, for an avatar."""
+    path = Path(file_path)
+    content_type = AVATAR_TYPES.get(path.suffix.lower())
+    if content_type is None:
+        msg = "An avatar must be a .png, .jpg, .jpeg, .gif or .webp file"
+        raise ValueError(msg)
+    data = await asyncio.to_thread(_read_bounded_file, path)
+    return await client.media.upload_bytes(data, path.name, content_type=content_type)
+
+
+def _read_bounded_file(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_MEDIA_BYTES + 1)
+    except OSError as exc:
+        msg = f"Cannot read {path}: {exc.strerror}"
+        raise ValueError(msg) from None
+    if len(data) > MAX_MEDIA_BYTES:
+        msg = "An avatar may be at most 5 MiB"
+        raise ValueError(msg)
+    return data
 
 
 def create_mcp_server(client_factory: Callable[[], MatrixMCPClient] = MatrixAPIClient) -> FastMCP:
