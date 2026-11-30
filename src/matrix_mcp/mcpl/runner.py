@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 POLICY_WAIT_SECONDS = 20.0
+CONFIG_WAIT_SECONDS = 300.0
 
 
 def configure_logging() -> None:
@@ -67,6 +68,19 @@ def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
     mcp.tool(matrix_save_media, annotations={"readOnlyHint": False, "destructiveHint": False})
 
 
+async def _wait_for_config(timeout: float = CONFIG_WAIT_SECONDS) -> MatrixMCPConfig:
+    """The credentials may be rendered by a secrets agent a little after the host starts us."""
+    deadline = anyio.current_time() + timeout
+    while True:
+        try:
+            return MatrixMCPConfig.load()
+        except (OSError, ValueError):
+            if anyio.current_time() >= deadline:
+                raise
+            _LOGGER.info("waiting for the Matrix config file")
+            await anyio.sleep(5)
+
+
 def build(mcp: FastMCP) -> tuple[McplConnection, Any]:
     connection = McplConnection()
     grant = Grant()
@@ -92,7 +106,7 @@ def build(mcp: FastMCP) -> tuple[McplConnection, Any]:
         if not grant.allows(INCOMING):
             _LOGGER.warning("matrix.messaging is not granted; MCP tools only")
             return
-        config = MatrixMCPConfig.load()
+        config = await _wait_for_config()
         listener = MatrixListener(
             config, ListenerSettings.from_env(), conn, grant, MatrixE2EE(config, catch_up=False)
         )

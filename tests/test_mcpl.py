@@ -436,3 +436,18 @@ async def test_undecryptable_events_are_delivered_after_the_grace(
     [sealed] = await listener._retry_pending()  # noqa: SLF001
     assert "missing room key" in text(sealed)
     assert listener.pending == {}
+
+
+async def test_listener_waits_for_the_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from matrix_mcp.mcpl import runner  # noqa: PLC0415
+
+    config = tmp_path / "config.json"
+    monkeypatch.setenv("MATRIX_MCP_CONFIG", str(config))
+    monkeypatch.setattr("anyio.sleep", lambda _s: asyncio.sleep(0))
+    with pytest.raises(OSError, match=r"config\.json"):
+        await runner._wait_for_config(timeout=0)  # noqa: SLF001
+    config.write_text(json.dumps({"homeserver": "http://127.0.0.1:9", "user_id": "@u:x"}))
+    loaded = await runner._wait_for_config(timeout=1)  # noqa: SLF001
+    assert loaded.user_id == "@u:x"
