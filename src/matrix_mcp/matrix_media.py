@@ -109,6 +109,22 @@ class MatrixMedia:
     async def download(
         self, media_url: str, *, attachment: EventAttachment | None = None
     ) -> DownloadedMedia:
+        data, content_type = await self.download_bytes(media_url, attachment=attachment)
+        return DownloadedMedia(
+            media_url=media_url,
+            content_type=content_type,
+            size=len(data),
+            data_base64=base64.b64encode(data).decode("ascii"),
+        )
+
+    async def download_bytes(
+        self,
+        media_url: str,
+        *,
+        attachment: EventAttachment | None = None,
+        max_bytes: int = MAX_MEDIA_BYTES,
+    ) -> tuple[bytes, str]:
+        """Download (and decrypt) media up to max_bytes; return the bytes and content type."""
         server, media_id = _mxc_parts(media_url)
         if attachment is not None and _mxc_parts(attachment.url) != (server, media_id):
             msg = "media_url does not match the attachment of the given event"
@@ -128,7 +144,7 @@ class MatrixMedia:
                                 f"({response.status_code})"
                             )
                             raise MatrixHTTPError(msg, status_code=response.status_code)
-                        data = await _read_media(response)
+                        data = await _read_media(response, max_bytes=max_bytes)
                         if response.is_error:
                             payload = _download_error_payload(data)
                             errcode = _download_errcode(payload)
@@ -153,12 +169,7 @@ class MatrixMedia:
         if attachment is not None and attachment.encryption is not None:
             data = _decrypt(data, attachment.encryption)
             content_type = attachment.mimetype or "application/octet-stream"
-        return DownloadedMedia(
-            media_url=media_url,
-            content_type=content_type,
-            size=len(data),
-            data_base64=base64.b64encode(data).decode("ascii"),
-        )
+        return data, content_type
 
     async def send(  # noqa: PLR0913 - Matrix attachment metadata.
         self,
@@ -276,7 +287,7 @@ def _validate_mime(content_type: str) -> None:
         raise ValueError(msg)
 
 
-async def _read_media(response: httpx.Response) -> bytes:
+async def _read_media(response: httpx.Response, *, max_bytes: int = MAX_MEDIA_BYTES) -> bytes:
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         msg = "Matrix media Content-Encoding must be identity to enforce the byte limit"
         raise ValueError(msg)
@@ -286,16 +297,18 @@ async def _read_media(response: httpx.Response) -> bytes:
             declared = int(length)
         except ValueError:
             declared = 0
-        if declared > MAX_MEDIA_BYTES:
-            msg = "Media exceeds the 5 MiB size limit"
-            raise ValueError(msg)
+        if declared > max_bytes:
+            raise ValueError(_size_limit_message(max_bytes))
     content = bytearray()
     async for chunk in response.aiter_raw(chunk_size=_CHUNK_BYTES):
-        if len(content) + len(chunk) > MAX_MEDIA_BYTES:
-            msg = "Media exceeds the 5 MiB size limit"
-            raise ValueError(msg)
+        if len(content) + len(chunk) > max_bytes:
+            raise ValueError(_size_limit_message(max_bytes))
         content.extend(chunk)
     return bytes(content)
+
+
+def _size_limit_message(max_bytes: int) -> str:
+    return f"Media exceeds the {max_bytes / (1024 * 1024):g} MiB size limit"
 
 
 def _download_error_payload(content: bytes) -> dict[str, object]:

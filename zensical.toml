@@ -18,6 +18,7 @@ nav = [
   { "Getting Started" = "getting-started.md" },
   { "Tool Reference" = "usage.md" },
   { "Encryption" = "encryption.md" },
+  { "MCPL" = "mcpl.md" },
   { "Authenticated HTTP" = "hosted.md" },
   { "Contributing" = "contributing.md" },
 ]

@@ -122,6 +122,18 @@ ignore = [
 "src/matrix_mcp/mcp_server.py" = [
   "PLR0913", # MCP tool signatures expose structured tool parameters directly
 ]
+"src/matrix_mcp/mcpl/*" = [
+  "C901",    # the event mapping and the sync step read best as one function each
+  "PLR0911", # one exit per event kind
+  "PLR0912", # one branch per event kind
+  "PLR0913", # the listener ties several collaborators together
+  "ASYNC109", # MCPL requests take a per-call timeout
+]
+"tests/test_mcpl*.py" = [
+  "ASYNC109", # the host double waits with explicit timeouts
+  "ASYNC240", # small fixture files
+  "PLR0915", # one end-to-end scenario
+]
 "tests/*" = [
   "S101",    # assert usage is fine in tests
   "PLR2004", # magic values are fine in tests

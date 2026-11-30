@@ -1,21 +1,44 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from platformdirs import user_config_dir
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 APP_NAME = "matrix-mcp"
 
 
+CONFIG_ENV = "MATRIX_MCP_CONFIG"
+DATA_DIR_ENV = "MATRIX_MCP_DATA_DIR"
+
+
 def default_config_path() -> Path:
+    explicit = os.environ.get(CONFIG_ENV)
+    if explicit:
+        return Path(explicit)
     candidates = _default_config_path_candidates()
     for candidate in candidates:
         if candidate.exists():
             return candidate
     return candidates[0]
+
+
+def data_directory(config_path: Callable[[], Path] | None = None) -> Path:
+    """Where the encryption store and ID refs live: MATRIX_MCP_DATA_DIR, or beside the config.
+
+    Separate from the config so the credentials can be rendered somewhere volatile while the
+    encryption store stays on persistent storage.
+    """
+    explicit = os.environ.get(DATA_DIR_ENV)
+    if explicit:
+        return Path(explicit)
+    return (config_path or default_config_path)().parent
 
 
 def _default_config_path_candidates() -> tuple[Path, ...]:

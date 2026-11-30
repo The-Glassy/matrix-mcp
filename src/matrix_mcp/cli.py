@@ -47,9 +47,10 @@ def serve(
 ) -> None:
     """Run stdio, or opt into authenticated HTTP using explicit hosted settings."""
     if transport == "stdio":
-        from matrix_mcp.mcp_server import create_mcp_server
+        # Plain MCP unless the host negotiates MCPL (Matrix rooms as live channels).
+        from matrix_mcp.mcpl.runner import serve_stdio
 
-        create_mcp_server().run()
+        serve_stdio()
         return
 
     from pydantic import ValidationError
