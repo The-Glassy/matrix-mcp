@@ -80,6 +80,7 @@ class MatrixMCPClient(ConversationClient, Protocol):
         thread_id: str | int | None = None,
         filename: str | None = None,
         content_type: str | None = None,
+        voice: bool = False,
     ) -> str: ...
 
 
@@ -199,12 +200,17 @@ class MatrixMCPTools:
         filename: str | None = None,
         content_type: str | None = None,
         mentions: list[str] | None = None,
+        voice: bool = False,  # noqa: FBT001, FBT002 - MCP tool parameter.
     ) -> dict[str, str]:
         """Send text or a local file, with optional thread and explicit text mentions.
 
         Markdown text is rendered to Matrix HTML. Text and files sent to end-to-end
-        encrypted rooms are encrypted, including the file.
+        encrypted rooms are encrypted, including the file. voice=true sends an audio
+        file (Ogg Opus) as a voice message.
         """
+        if voice and not file_path:
+            msg = "voice requires file_path"
+            raise ValueError(msg)
         if file_path:
             if mentions is not None:
                 msg = "mentions are supported only for text messages"
@@ -216,6 +222,7 @@ class MatrixMCPTools:
                     thread_id=thread_id,
                     filename=filename,
                     content_type=content_type,
+                    **({"voice": True} if voice else {}),
                 )
             return {"event_id": event_id}
         if body is None:

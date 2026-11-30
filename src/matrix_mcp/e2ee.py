@@ -34,7 +34,7 @@ from nio.exceptions import EncryptionError
 from nio.rooms import MatrixRoom
 from peewee import PeeweeException
 
-from matrix_mcp.config import default_config_path
+from matrix_mcp.config import data_directory, default_config_path
 from matrix_mcp.http_headers import resolve_http_headers
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id, uncached_sync_filter
 from matrix_mcp.tls import default_ssl_context
@@ -77,7 +77,7 @@ _CATCH_UP_FILTER: dict[str, Any] = {
 def e2ee_store_path(config: MatrixMCPConfig) -> Path:
     key = f"{config.normalized_homeserver}|{config.user_id or ''}|{config.device_id or ''}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return default_config_path().with_name(f"e2ee-{digest}")
+    return data_directory(default_config_path) / f"e2ee-{digest}"
 
 
 def e2ee_lock_path(store_path: Path) -> Path:
@@ -121,6 +121,7 @@ class MatrixE2EE:
         *,
         store_path: Path | None = None,
         lock_timeout: float = _LOCK_TIMEOUT_SECONDS,
+        catch_up: bool = True,
     ) -> None:
         token = config.access_token_value()
         if not token or not config.user_id or not config.device_id:
@@ -133,6 +134,9 @@ class MatrixE2EE:
         self._access_token = token
         self._store_path = store_path
         self._lock_timeout = lock_timeout
+        # A long-lived owner that runs its own /sync (the MCPL listener) receives room keys
+        # there; its first sync must not be preceded by a key-only sync that moves the token.
+        self._catch_up = catch_up
         self._open_lock = asyncio.Lock()
         self._client: AsyncClient | None = None
         self._file_lock: AsyncFileLock | None = None
@@ -266,6 +270,10 @@ class MatrixE2EE:
             if file_lock is not None:
                 await file_lock.release()
 
+    async def session(self) -> AsyncClient:
+        """Open (once) and return the device's crypto client; the caller must aclose() later."""
+        return await self._session()
+
     async def _session(self) -> AsyncClient:
         async with self._open_lock:
             if self._client is not None:
@@ -300,9 +308,10 @@ class MatrixE2EE:
             client = self._new_client(path)
             await self._check_device_identity(client)
             await _upload_keys(client)
-            await _catch_up(client)
-            await _upload_keys(client)
-            await _send_queued_to_device(client)
+            if self._catch_up:
+                await _catch_up(client)
+                await _upload_keys(client)
+                await _send_queued_to_device(client)
         except BaseException as exc:
             await _release(client, file_lock)
             if isinstance(exc, E2EEUnavailableError) or not isinstance(exc, Exception):
@@ -393,6 +402,21 @@ class MatrixE2EE:
             msg = "End-to-end encryption support is not installed"
             raise E2EEUnavailableError(msg)
         return client
+
+
+# A process-wide session held open by a long-lived owner (the MCPL listener). While it is
+# set, tool calls in the same process use it instead of opening the store themselves, which
+# would wait on the file lock the owner holds.
+_shared_session: MatrixE2EE | None = None
+
+
+def shared_session() -> MatrixE2EE | None:
+    return _shared_session
+
+
+def set_shared_session(session: MatrixE2EE | None) -> None:
+    global _shared_session  # noqa: PLW0603 - One crypto owner per process.
+    _shared_session = session
 
 
 async def _upload_keys(client: AsyncClient) -> None:

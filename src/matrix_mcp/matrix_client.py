@@ -32,7 +32,7 @@ from nio.api import RelationshipType
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from matrix_mcp.config import MatrixMCPConfig
-from matrix_mcp.e2ee import MatrixE2EE
+from matrix_mcp.e2ee import MatrixE2EE, shared_session
 from matrix_mcp.http_headers import resolve_http_headers
 from matrix_mcp.id_state import MatrixIdStore
 from matrix_mcp.matrix_events import (
@@ -186,7 +186,7 @@ class MatrixDriver(Protocol):
         mentions: list[str] | None = None,
     ) -> str: ...
 
-    async def send_file(
+    async def send_file(  # noqa: PLR0913 - Matrix attachment metadata.
         self,
         room_id: str,
         file_path: str,
@@ -194,6 +194,7 @@ class MatrixDriver(Protocol):
         thread_id: str | None = None,
         filename: str | None = None,
         content_type: str | None = None,
+        voice: bool = False,
     ) -> str: ...
 
 
@@ -204,8 +205,11 @@ class NioMatrixDriver:
             msg = "Matrix credentials are incomplete. Run `matrix-mcp auth` first."
             raise RuntimeError(msg)
         self._config = config
-        # The crypto session opens lazily, only when an encrypted room needs it.
-        self.crypto = MatrixE2EE(config) if e2ee else None
+        # The crypto session opens lazily, only when an encrypted room needs it. A session
+        # held open by this process's listener is borrowed, never closed here.
+        shared = shared_session() if e2ee else None
+        self._owns_crypto = shared is None
+        self.crypto = shared or (MatrixE2EE(config) if e2ee else None)
         self.http = MatrixHTTP(config)
         self.events = MatrixEvents(self.http, crypto=self.crypto)
         self.rooms = MatrixRooms(self.http, crypto=self.crypto)
@@ -235,7 +239,7 @@ class NioMatrixDriver:
         try:
             await self._client.close()
         finally:
-            if self.crypto is not None:
+            if self.crypto is not None and self._owns_crypto:
                 await self.crypto.aclose()
 
     async def whoami(self) -> dict[str, str | None]:
@@ -563,7 +567,7 @@ class NioMatrixDriver:
         content = build_text_message_content(body, mentions=mentions, relates_to=relates_to)
         return await self.events.send(room_id, "m.room.message", content)
 
-    async def send_file(
+    async def send_file(  # noqa: PLR0913 - Matrix attachment metadata.
         self,
         room_id: str,
         file_path: str,
@@ -571,6 +575,7 @@ class NioMatrixDriver:
         thread_id: str | None = None,
         filename: str | None = None,
         content_type: str | None = None,
+        voice: bool = False,
     ) -> str:
         path = await AsyncPath(file_path).expanduser()
         display_name = filename or path.name
@@ -598,6 +603,10 @@ class NioMatrixDriver:
                 size=size,
                 thread_id=thread_id,
                 encryption=encryption,
+                voice=voice,
+                duration_ms=await asyncio.to_thread(ogg_opus_duration_ms, str(path))
+                if voice
+                else None,
             )
             return await self.events.send(room_id, "m.room.message", content)
         msg = f"Matrix media upload failed: {upload_response}"
@@ -744,7 +753,7 @@ class MatrixAPIClient:
             mentions=mentions,
         )
 
-    async def send_file(
+    async def send_file(  # noqa: PLR0913 - Matrix attachment metadata.
         self,
         room_id: str | int,
         file_path: str,
@@ -752,6 +761,7 @@ class MatrixAPIClient:
         thread_id: str | int | None = None,
         filename: str | None = None,
         content_type: str | None = None,
+        voice: bool = False,
     ) -> str:
         return await self._driver.send_file(
             self._resolve_room(room_id),
@@ -759,6 +769,7 @@ class MatrixAPIClient:
             thread_id=self._resolve_optional_event(thread_id),
             filename=filename,
             content_type=content_type,
+            **({"voice": True} if voice else {}),
         )
 
     def _with_room_ref[RoomT: MatrixRoom](self, room: RoomT) -> RoomT:
@@ -808,6 +819,27 @@ async def _optional[T](awaitable: Awaitable[T]) -> T | None:
         return await awaitable
     except RuntimeError:
         return None
+
+
+def ogg_opus_duration_ms(path: str) -> int | None:
+    """Duration of an Ogg Opus file from its last page's granule position, or None."""
+    try:
+        with open(path, "rb") as handle:  # noqa: PTH123 - Small sync read in a worker thread.
+            head = handle.read(4096)
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - 65536))
+            tail = handle.read()
+    except OSError:
+        return None
+    opus_head = head.find(b"OpusHead")
+    last_page = tail.rfind(b"OggS")
+    if opus_head < 0 or last_page < 0 or len(tail) < last_page + 14:
+        return None
+    pre_skip = int.from_bytes(head[opus_head + 10 : opus_head + 12], "little")
+    granule = int.from_bytes(tail[last_page + 6 : last_page + 14], "little")
+    samples = granule - pre_skip
+    return samples * 1000 // 48000 if 0 < samples < 2**62 else None
 
 
 def _validate_limit(limit: int) -> None:
@@ -889,16 +921,27 @@ def _file_message_content(  # noqa: PLR0913 - Matrix attachment metadata.
     size: int,
     thread_id: str | None,
     encryption: dict[str, Any] | None = None,
+    voice: bool = False,
+    duration_ms: int | None = None,
 ) -> dict[str, object]:
+    media_type = content_type.split("/", 1)[0].lower()
+    info: dict[str, object] = {"mimetype": content_type, "size": size}
     content: dict[str, object] = {
         "body": filename,
         "filename": filename,
-        "info": {
-            "mimetype": content_type,
-            "size": size,
-        },
-        "msgtype": "m.file",
+        "info": info,
+        # Clients render images, audio and video inline only with their own msgtype.
+        "msgtype": f"m.{media_type}" if media_type in {"image", "audio", "video"} else "m.file",
     }
+    if voice:
+        # MSC3245 voice message (shown as a voice note), MSC1767 audio for its duration.
+        content["msgtype"] = "m.audio"
+        content["org.matrix.msc3245.voice"] = {}
+        content["org.matrix.msc1767.audio"] = (
+            {"duration": duration_ms} if duration_ms is not None else {}
+        )
+        if duration_ms is not None:
+            info["duration"] = duration_ms
     if encryption is None:
         content["url"] = content_uri
     else:
