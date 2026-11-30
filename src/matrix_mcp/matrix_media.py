@@ -84,6 +84,18 @@ class MatrixMedia:
         if base64.b64encode(data).decode("ascii") != data_base64:
             msg = "Media must use canonical base64 encoding"
             raise ValueError(msg)
+        return await self.upload_bytes(data, filename, content_type=content_type)
+
+    async def upload_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> UploadedMedia:
+        """Upload unencrypted media (at most 5 MiB), such as an avatar image."""
+        _validate_filename(filename)
+        _validate_mime(content_type)
         if len(data) > MAX_MEDIA_BYTES:
             msg = "Media exceeds the 5 MiB size limit"
             raise ValueError(msg)

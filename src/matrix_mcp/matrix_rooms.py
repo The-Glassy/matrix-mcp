@@ -20,6 +20,12 @@ _MAX_INVITEES = 100
 _MAX_HIERARCHY_DEPTH = 5
 _MAX_RECEIPT_EVENT_FETCHES = 20
 _MEGOLM_ALGORITHM = "m.megolm.v1.aes-sha2"
+_SPACE_TYPE = "m.space"
+_SPACE_CHILD = "m.space.child"
+_SPACE_PARENT = "m.space.parent"
+# Room versions from 12 on give creators unlimited power (MSC4289); co-owners become creators.
+_PRIVILEGED_CREATORS_VERSION = 12
+_MAX_ORDER_LENGTH = 50
 _ACTIVITY_TYPES = ["m.room.message", "m.room.encrypted"]
 # Some homeservers (Tuwunel) apply the type filter after taking the newest events,
 # so look past a few trailing state changes to find the newest message.
@@ -109,6 +115,46 @@ class SpaceRoom(BaseModel):
     join_rule: str | None = None
     joined: bool = Field(description="Whether the connected user has joined this room.")
     children: list[str] = Field(default_factory=list)
+
+
+class CreatedRoom(BaseModel):
+    room_id: str
+    encrypted: bool | None = Field(
+        description="Whether the new room is end-to-end encrypted; null if it could not be read."
+    )
+    owners: list[str] = Field(
+        default_factory=list,
+        description="Users given the same control of the room as the connected user.",
+    )
+    space_id: str | None = Field(
+        default=None, description="The space the room was added to, if any."
+    )
+
+
+class SpaceChildResult(BaseModel):
+    space_id: str
+    room_id: str
+    parent_link: bool = Field(
+        description=(
+            "Whether the room's own m.space.parent link was also written; false when the "
+            "connected user may not change that room's state."
+        )
+    )
+
+
+class SpaceChild(BaseModel):
+    room_id: str
+    name: str | None = None
+    topic: str | None = None
+    room_type: str | None = None
+    suggested: bool = False
+    order: str | None = None
+    joined: bool = Field(description="Whether the connected user has joined this room.")
+
+
+class SpaceChildren(BaseModel):
+    space_id: str
+    children: list[SpaceChild]
 
 
 class SpaceHierarchy(BaseModel):
@@ -241,20 +287,57 @@ class MatrixRooms:
         body: dict[str, object] = {} if reason is None else {"reason": reason}
         await self.http.json("POST", f"/_matrix/client/v3/rooms/{room}/leave", body=body)
 
-    async def create(
+    async def create(  # noqa: PLR0913 - Matrix room creation has many independent options.
         self,
         *,
         name: str | None = None,
         topic: str | None = None,
         invite: list[str] | None = None,
-    ) -> str:
-        if invite is not None:
-            if len(invite) > _MAX_INVITEES:
-                msg = "At most 100 invitees are supported"
+        encrypted: bool | None = None,
+        owners: list[str] | None = None,
+        space: bool = False,
+        parent_space_id: str | None = None,
+    ) -> CreatedRoom:
+        """Create a private, invite-only room or space.
+
+        encrypted=None follows the homeserver's default for private rooms; False uses the
+        public preset with an invite-only join rule, since some homeservers encrypt every
+        room made with the private preset. A space is never encrypted. owners get the same
+        control as the creator. With parent_space_id the room is added to that space, and
+        members of the space may join it.
+        """
+        _validate_users(invite or [])
+        co_owners = [o for o in dict.fromkeys(owners or []) if o != self.http.user_id]
+        _validate_users(co_owners)
+        if space and encrypted:
+            msg = "A space cannot be encrypted"
+            raise ValueError(msg)
+        if parent_space_id is not None:
+            _identifier(parent_space_id, sigils="!")
+            # Refuse before anything is created: a room outside the space would be left behind.
+            if not await self._may_send_state(parent_space_id, _SPACE_CHILD):
+                msg = "You may not add rooms to that space; ask its admins for a higher power level"
                 raise ValueError(msg)
-            for user_id in invite:
-                _identifier(user_id, sigils="@")
-        body: dict[str, object] = {"visibility": "private", "preset": "private_chat"}
+        body: dict[str, object] = {
+            "visibility": "private",
+            "preset": "public_chat" if space or encrypted is False else "private_chat",
+        }
+        initial_state = _initial_state(
+            encrypted=False if space else encrypted,
+            parent=parent_space_id,
+            server_name=self._server_name(),
+        )
+        if initial_state:
+            body["initial_state"] = initial_state
+        creation: dict[str, object] = {"type": _SPACE_TYPE} if space else {}
+        if co_owners and await self._creators_are_privileged():
+            creation["additional_creators"] = co_owners
+        elif co_owners:
+            body["power_level_content_override"] = {
+                "users": dict.fromkeys([self.http.user_id, *co_owners], 100)
+            }
+        if creation:
+            body["creation_content"] = creation
         body.update(
             {
                 key: value
@@ -262,8 +345,17 @@ class MatrixRooms:
                 if value is not None
             }
         )
-        return _room_result(
+        room_id = _room_result(
             await self.http.json("POST", "/_matrix/client/v3/createRoom", body=body)
+        )
+        if parent_space_id is not None:
+            await self._put_space_child(parent_space_id, room_id, suggested=False, order=None)
+        try:
+            is_encrypted: bool | None = await self.http.room_is_encrypted(room_id)
+        except RuntimeError:
+            is_encrypted = None
+        return CreatedRoom(
+            room_id=room_id, encrypted=is_encrypted, owners=co_owners, space_id=parent_space_id
         )
 
     async def create_dm(self, user_id: str, *, encrypted: bool = False) -> DirectRoom:
@@ -313,6 +405,173 @@ class MatrixRooms:
             )
             raise RuntimeError(msg) from None
         return DirectRoom(room_id=room_id, created=True)
+
+    async def add_space_child(
+        self,
+        space_id: str,
+        room_id: str,
+        *,
+        suggested: bool = False,
+        order: str | None = None,
+    ) -> SpaceChildResult:
+        """List a room in a space; also link the room back to the space where permitted."""
+        _identifier(space_id, sigils="!")
+        _identifier(room_id, sigils="!")
+        if space_id == room_id:
+            msg = "A space cannot contain itself"
+            raise ValueError(msg)
+        if order is not None and not re.fullmatch(r"[\x20-\x7e]{1,50}", order):
+            msg = f"order must be 1 to {_MAX_ORDER_LENGTH} printable ASCII characters"
+            raise ValueError(msg)
+        await self._put_space_child(space_id, room_id, suggested=suggested, order=order)
+        linked = await self._put_optional_state(
+            room_id,
+            _SPACE_PARENT,
+            space_id,
+            {"via": [self._server_name()], "canonical": True},
+        )
+        return SpaceChildResult(space_id=space_id, room_id=room_id, parent_link=linked)
+
+    async def remove_space_child(self, space_id: str, room_id: str) -> SpaceChildResult:
+        """Remove a room from a space (empty m.space.child), and its link back where permitted."""
+        _identifier(space_id, sigils="!")
+        _identifier(room_id, sigils="!")
+        await self._put_state(space_id, _SPACE_CHILD, room_id, {})
+        unlinked = await self._put_optional_state(room_id, _SPACE_PARENT, space_id, {})
+        return SpaceChildResult(space_id=space_id, room_id=room_id, parent_link=unlinked)
+
+    async def space_children(self, space_id: str) -> SpaceChildren:
+        """Every room listed in a joined space's state, named where the server shows it."""
+        space = _identifier(space_id, sigils="!")
+        state = await self.http.json_list("GET", f"/_matrix/client/v3/rooms/{space}/state")
+        listed: dict[str, dict[str, Any]] = {}
+        for event in state:
+            if not isinstance(event, dict) or event.get("type") != _SPACE_CHILD:
+                continue
+            child = event.get("state_key")
+            content = _content(event)
+            # A child without a non-empty via list has been removed (Matrix spec, spaces).
+            if (
+                isinstance(child, str)
+                and child.startswith("!")
+                and _string_list(content.get("via"))
+            ):
+                listed[child] = content
+        summaries: dict[str, SpaceRoom] = {}
+        try:
+            hierarchy = await self.hierarchy(space_id, limit=_MAX_PAGE, max_depth=1)
+            summaries = {room.room_id: room for room in hierarchy.rooms}
+        except (MatrixHTTPError, RuntimeError):
+            pass  # Names are a convenience; the space's own state is the list.
+        joined = set(await self._joined_rooms())
+        children = []
+        for child, content in listed.items():
+            summary = summaries.get(child)
+            order = content.get("order")
+            children.append(
+                SpaceChild(
+                    room_id=child,
+                    name=summary.name if summary else None,
+                    topic=summary.topic if summary else None,
+                    room_type=summary.room_type if summary else None,
+                    suggested=content.get("suggested") is True,
+                    order=order if isinstance(order, str) else None,
+                    joined=child in joined,
+                )
+            )
+        children.sort(key=lambda c: (c.order is None, c.order or "", (c.name or "").casefold()))
+        return SpaceChildren(space_id=space_id, children=children)
+
+    async def _put_space_child(
+        self, space_id: str, room_id: str, *, suggested: bool, order: str | None
+    ) -> None:
+        content: dict[str, object] = {"via": [self._server_name()], "suggested": suggested}
+        if order is not None:
+            content["order"] = order
+        await self._put_state(space_id, _SPACE_CHILD, room_id, content)
+
+    async def _put_state(
+        self, room_id: str, event_type: str, state_key: str, content: dict[str, object]
+    ) -> str:
+        room = _identifier(room_id, sigils="!")
+        path = (
+            f"/_matrix/client/v3/rooms/{room}/state/{quote(event_type, safe='')}"
+            f"/{quote(state_key, safe='')}"
+        )
+        result = await self.http.json("PUT", path, body=content)
+        event_id = result.get("event_id")
+        if not isinstance(event_id, str):
+            msg = "Matrix returned an invalid state event ID"
+            raise RuntimeError(msg)  # noqa: TRY004 - Invalid upstream response.
+        return event_id
+
+    async def _put_optional_state(
+        self, room_id: str, event_type: str, state_key: str, content: dict[str, object]
+    ) -> bool:
+        """Write state the connected user may lack permission for; False when refused."""
+        try:
+            await self._put_state(room_id, event_type, state_key, content)
+        except MatrixHTTPError as exc:
+            if exc.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND}:
+                return False
+            raise
+        return True
+
+    async def _may_send_state(self, room_id: str, event_type: str) -> bool:
+        """Whether the connected user's power level allows this state event in the room."""
+        room = _identifier(room_id, sigils="!")
+        try:
+            state = await self.http.json_list("GET", f"/_matrix/client/v3/rooms/{room}/state")
+        except MatrixHTTPError as exc:
+            if exc.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND}:
+                return False  # Not a member: certainly not allowed to change it.
+            raise
+        current = {
+            (event.get("type"), event.get("state_key")): event
+            for event in state
+            if isinstance(event, dict)
+        }
+        create = current.get(("m.room.create", ""), {})
+        create_content = _content(create)
+        version = create_content.get("room_version")
+        creators = {create.get("sender"), *_string_list(create_content.get("additional_creators"))}
+        if (
+            self.http.user_id in creators
+            and isinstance(version, str)
+            and version.isdigit()
+            and int(version) >= _PRIVILEGED_CREATORS_VERSION
+        ):
+            return True
+        levels = _content(current.get(("m.room.power_levels", ""), {}))
+        users = levels.get("users")
+        events = levels.get("events")
+        own = _level(
+            users.get(self.http.user_id) if isinstance(users, dict) else None,
+            levels.get("users_default"),
+        )
+        needed = _level(
+            events.get(event_type) if isinstance(events, dict) else None,
+            levels.get("state_default"),
+            50,
+        )
+        return own >= needed
+
+    async def _creators_are_privileged(self) -> bool:
+        """Whether new rooms get a version where creators are unlimited (12 and later)."""
+        try:
+            result = await self.http.json("GET", "/_matrix/client/v3/capabilities")
+        except (MatrixHTTPError, RuntimeError):
+            return False
+        versions = _content({"content": result.get("capabilities")}).get("m.room_versions")
+        default = versions.get("default") if isinstance(versions, dict) else None
+        return (
+            isinstance(default, str)
+            and default.isdigit()
+            and int(default) >= (_PRIVILEGED_CREATORS_VERSION)
+        )
+
+    def _server_name(self) -> str:
+        return self.http.user_id.split(":", 1)[1]
 
     async def hierarchy(
         self,
@@ -666,6 +925,70 @@ def _room_result(result: dict[str, Any]) -> str:
         raise RuntimeError(msg)  # noqa: TRY004 - Invalid upstream response, not caller input.
     _identifier(room_id, sigils="!")
     return room_id
+
+
+def _validate_users(user_ids: list[str]) -> None:
+    if len(user_ids) > _MAX_INVITEES:
+        msg = "At most 100 invitees are supported"
+        raise ValueError(msg)
+    for user_id in user_ids:
+        _identifier(user_id, sigils="@")
+
+
+def _initial_state(
+    *, encrypted: bool | None, parent: str | None, server_name: str
+) -> list[dict[str, object]]:
+    """State that replaces the preset's: encryption, the join rule, and the parent space."""
+    state: list[dict[str, object]] = []
+    if encrypted is False:
+        # The public preset (no automatic encryption), made private again.
+        state += [
+            {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "content": {"history_visibility": "shared"},
+            },
+            {
+                "type": "m.room.guest_access",
+                "state_key": "",
+                "content": {"guest_access": "forbidden"},
+            },
+        ]
+    elif encrypted:
+        state.append(
+            {
+                "type": "m.room.encryption",
+                "state_key": "",
+                "content": {"algorithm": _MEGOLM_ALGORITHM},
+            }
+        )
+    if parent is not None:
+        # Members of the space may join; everyone else still needs an invitation.
+        state = [s for s in state if s["type"] != "m.room.join_rules"]
+        state += [
+            {
+                "type": "m.room.join_rules",
+                "state_key": "",
+                "content": {
+                    "join_rule": "restricted",
+                    "allow": [{"type": "m.room_membership", "room_id": parent}],
+                },
+            },
+            {
+                "type": _SPACE_PARENT,
+                "state_key": parent,
+                "content": {"via": [server_name], "canonical": True},
+            },
+        ]
+    return state
+
+
+def _level(value: object, default: object, fallback: int = 0) -> int:
+    for candidate in (value, default):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return fallback
 
 
 def _validate_page(limit: int, offset: int) -> None:

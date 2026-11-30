@@ -17,9 +17,12 @@ from matrix_mcp.matrix_events import (
 from matrix_mcp.matrix_media import DownloadedMedia, EventAttachment, UploadedMedia
 from matrix_mcp.matrix_moderation import PinnedEvents, PowerLevels
 from matrix_mcp.matrix_rooms import (
+    CreatedRoom,
     DirectRoom,
     InvitationPage,
     ReceiptList,
+    SpaceChildren,
+    SpaceChildResult,
     SpaceHierarchy,
     UnreadPage,
 )
@@ -40,6 +43,7 @@ READ_TOOLS = {
     "matrix_list_invitations",
     "matrix_get_unread",
     "matrix_download_media",
+    "matrix_list_space_children",
 }
 DESTRUCTIVE_TOOLS = {
     "matrix_edit_message",
@@ -48,13 +52,16 @@ DESTRUCTIVE_TOOLS = {
     "matrix_kick_user",
     "matrix_ban_user",
     "matrix_set_power_level",
+    "matrix_remove_space_child",
 }
 WRITE_TOOLS = {
     "matrix_reply",
     "matrix_react",
     "matrix_join_room",
     "matrix_create_room",
+    "matrix_create_space",
     "matrix_create_dm",
+    "matrix_add_space_child",
     "matrix_mark_read",
     "matrix_upload_media",
     "matrix_send_media",
@@ -140,9 +147,21 @@ class FakeRooms:
     async def leave(self, room_id: str, **kwargs: Any) -> None:
         self.calls.append(("leave", {"room_id": room_id, **kwargs}))
 
-    async def create(self, **kwargs: Any) -> str:
+    async def create(self, **kwargs: Any) -> CreatedRoom:
         self.calls.append(("create", kwargs))
-        return "!created"
+        return CreatedRoom(room_id="!created", encrypted=True)
+
+    async def add_space_child(self, space_id: str, room_id: str, **kwargs: Any) -> SpaceChildResult:
+        self.calls.append(("add_space_child", {"space_id": space_id, "room_id": room_id, **kwargs}))
+        return SpaceChildResult(space_id=space_id, room_id=room_id, parent_link=True)
+
+    async def remove_space_child(self, space_id: str, room_id: str) -> SpaceChildResult:
+        self.calls.append(("remove_space_child", {"space_id": space_id, "room_id": room_id}))
+        return SpaceChildResult(space_id=space_id, room_id=room_id, parent_link=False)
+
+    async def space_children(self, space_id: str) -> SpaceChildren:
+        self.calls.append(("space_children", {"space_id": space_id}))
+        return SpaceChildren(space_id=space_id, children=[])
 
     async def unread(self, **kwargs: Any) -> UnreadPage:
         self.calls.append(("unread", kwargs))
@@ -428,8 +447,59 @@ async def test_history_dispatch_accepts_domainless_room_id_without_marking_read(
                     "name": "Project",
                     "topic": "Planning",
                     "invite": ["@bob:example.com"],
+                    "encrypted": None,
+                    "owners": [],
+                    "parent_space_id": None,
                 },
             ),
+        ),
+        (
+            "matrix_create_room",
+            {"name": "Notes", "encrypted": False, "space_id": "!space"},
+            (
+                "create",
+                {
+                    "name": "Notes",
+                    "topic": None,
+                    "invite": None,
+                    "encrypted": False,
+                    "owners": [],
+                    "parent_space_id": "!space",
+                },
+            ),
+        ),
+        (
+            "matrix_create_space",
+            {"name": "Team", "invite": ["@bob:example.com"]},
+            (
+                "create",
+                {
+                    "name": "Team",
+                    "topic": None,
+                    "invite": ["@bob:example.com"],
+                    "owners": [],
+                    "space": True,
+                    "parent_space_id": None,
+                },
+            ),
+        ),
+        (
+            "matrix_add_space_child",
+            {"space_id": "!space", "room_id": "!v12hash", "suggested": True, "order": "a"},
+            (
+                "add_space_child",
+                {"space_id": "!space", "room_id": "!v12hash", "suggested": True, "order": "a"},
+            ),
+        ),
+        (
+            "matrix_remove_space_child",
+            {"space_id": "!space", "room_id": "!v12hash"},
+            ("remove_space_child", {"space_id": "!space", "room_id": "!v12hash"}),
+        ),
+        (
+            "matrix_list_space_children",
+            {"space_id": "!space"},
+            ("space_children", {"space_id": "!space"}),
         ),
         (
             "matrix_search_messages",

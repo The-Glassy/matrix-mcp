@@ -53,11 +53,21 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 TIMELINE_TYPES = ["m.room.message", "m.room.encrypted", "m.reaction", "m.room.redaction"]
+# State changes in the timeline keep nio's room model (name, members, encryption, type) current;
+# homeservers need not repeat a filtered-out timeline state event in the state block.
+ROOM_STATE_TYPES = [
+    "m.room.create",
+    "m.room.name",
+    "m.room.canonical_alias",
+    "m.room.member",
+    "m.room.encryption",
+]
 SYNC_FILTER: dict[str, Any] = {
     "presence": {"types": []},
-    "account_data": {"types": []},
+    # The direct-chat map: chats this account starts itself are direct too.
+    "account_data": {"types": ["m.direct"]},
     "room": {
-        "timeline": {"limit": 50, "types": TIMELINE_TYPES},
+        "timeline": {"limit": 50, "types": TIMELINE_TYPES + ROOM_STATE_TYPES},
         "ephemeral": {"types": []},
         "account_data": {"types": []},
         "state": {"lazy_load_members": False},
@@ -120,6 +130,8 @@ class MatrixListener:
         self.me = Me(config.user_id)
         self.client: AsyncClient | None = None
         self.registered: set[str] = set()
+        # What the host was last told about each registered channel.
+        self.announced: dict[str, dict[str, Any]] = {}
         self.rooms: dict[str, RoomInfo] = {}
         # Undecryptable events waiting for their room key: event_id -> (room, raw, first seen).
         self.pending: dict[str, tuple[str, dict[str, Any], float]] = {}
@@ -180,9 +192,12 @@ class MatrixListener:
             msg = f"Matrix sync failed: {response}"
             raise RuntimeError(msg)  # noqa: TRY004 - Upstream error response.
         await self._keys_housekeeping(response)
-        self._refresh_rooms(response, client)
+        changed = self._note_direct_rooms(response)
+        self._refresh_rooms(set(response.rooms.join) | changed, client)
         if first:
             await self._register_all()
+        else:
+            await self._announce_updates()
         messages: list[dict[str, Any]] = []
         if baseline:
             _LOGGER.info("first start: quiet baseline at %s", response.next_batch)
@@ -194,17 +209,15 @@ class MatrixListener:
                     ):
                         self.state.note_delivered(event.source["event_id"])
         else:
+            known = set(self.registered)
             await self._announce_new_rooms(response)
             for room_id, join_info in response.rooms.join.items():
                 for event in join_info.timeline.events:
                     built = await self._handle_event(room_id, event)
                     if built is not None:
                         messages.append(built)
-                if (
-                    join_info.timeline.limited
-                    and channel_id(room_id) in self.registered
-                    and not first
-                ):
+                # A room joined in this batch starts limited: its history is not missed news.
+                if join_info.timeline.limited and channel_id(room_id) in known and not first:
                     _LOGGER.info(
                         "room %s: more messages than one sync returns; older ones skipped", room_id
                     )
@@ -237,8 +250,22 @@ class MatrixListener:
 
     # -- rooms ------------------------------------------------------------------------------
 
-    def _refresh_rooms(self, response: SyncResponse, client: AsyncClient) -> None:
-        for room_id in response.rooms.join:
+    def _note_direct_rooms(self, response: SyncResponse) -> set[str]:
+        """Rooms newly listed in the account's m.direct map (e.g. a chat it started)."""
+        added: set[str] = set()
+        for event in response.account_data_events:
+            content = getattr(event, "content", None)
+            if getattr(event, "type", None) != "m.direct" or not isinstance(content, dict):
+                continue
+            for rooms in content.values():
+                if isinstance(rooms, list):
+                    added.update(r for r in rooms if isinstance(r, str))
+        added -= self.state.direct_rooms
+        self.state.direct_rooms |= added
+        return added
+
+    def _refresh_rooms(self, room_ids: set[str], client: AsyncClient) -> None:
+        for room_id in room_ids:
             room = client.rooms.get(room_id)
             if room is not None:
                 info = self._room_info(room)
@@ -276,6 +303,7 @@ class MatrixListener:
             r.get("id") for r in (result or {}).get("results", []) if r.get("accepted") is True
         } or {c["id"] for c in channels}
         self.registered = set(accepted)
+        self.announced = {c["id"]: c for c in channels if c["id"] in self.registered}
         _LOGGER.info("registered %d Matrix room(s) as channels", len(self.registered))
 
     async def _announce_new_rooms(self, response: SyncResponse) -> None:
@@ -287,7 +315,21 @@ class MatrixListener:
         if added and self.grant.allows(REGISTER):
             await self.connection.request("channels/changed", {"added": added})
             self.registered.update(c["id"] for c in added)
+            self.announced.update({c["id"]: c for c in added})
             _LOGGER.info("registered %d new room(s)", len(added))
+
+    async def _announce_updates(self) -> None:
+        """Tell the host when a registered room's name, kind or encryption changed."""
+        updated = [
+            current
+            for info in self.rooms.values()
+            if (current := descriptor(info))["id"] in self.registered
+            and self.announced.get(current["id"]) not in (None, current)
+        ]
+        if updated and self.grant.allows(REGISTER):
+            await self.connection.request("channels/changed", {"updated": updated})
+            self.announced.update({c["id"]: c for c in updated})
+            _LOGGER.info("updated %d room(s)", len(updated))
 
     async def _handle_invites(self, response: SyncResponse) -> None:
         client = self.client
@@ -330,6 +372,8 @@ class MatrixListener:
         if removed and self.grant.allows(REGISTER):
             await self.connection.request("channels/changed", {"removed": removed})
             self.registered.difference_update(removed)
+            for channel in removed:
+                self.announced.pop(channel, None)
 
     # -- events -----------------------------------------------------------------------------
 

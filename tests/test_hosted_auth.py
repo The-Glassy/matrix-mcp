@@ -1060,7 +1060,7 @@ async def test_room_profile_tool_hints_and_input_boundaries(browser: OAuthBrowse
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
     for tool in tools.values():
         assert tool["annotations"]["readOnlyHint"] in {True, False}, tool["name"]
-    assert len(tools) == 43
+    assert len(tools) == 47
     assert tools["matrix_search_messages"]["annotations"]["readOnlyHint"] is True
     assert tools["matrix_ban_user"]["annotations"]["destructiveHint"] is True
     assert tools["matrix_read_thread"]["annotations"]["readOnlyHint"] is True
