@@ -257,8 +257,14 @@ def build_message(
     me: Me,
     *,
     bot_users: re.Pattern[str] | None = None,
+    raw_content: bool = False,
 ) -> dict[str, Any]:
-    """One `channels/incoming` message for a room message, edit or undecryptable event."""
+    """One `channels/incoming` message for a room message, edit or undecryptable event.
+
+    With `raw_content` the metadata also carries the message's own text (`body`, without a reply
+    fallback), its HTML (`formattedBody`), its intentional mentions (`mentionedUserIds`; absent
+    when the client sent no `m.mentions`), its `msgtype` and the server's `timestampMs`.
+    """
     body = strip_reply_fallback(message.body) if message.reply else message.body
     mentioned = not message.undecryptable and mentions_me(message.content, body, me)
     reply_to_me = message.reply is not None and message.reply.sender == me.user_id
@@ -283,6 +289,8 @@ def build_message(
         "attachmentPath": attachment.path if attachment else None,
     }
     metadata.update({k: v for k, v in optional.items() if v})
+    if raw_content:
+        metadata.update(_raw(message, body))
     result = _base(
         room, message.event_id, message.sender, message.sender_name, message.timestamp_ms
     )
@@ -293,6 +301,24 @@ def build_message(
     if message.thread_id:
         result["threadId"] = message.thread_id
     return result
+
+
+def _raw(message: Incoming, body: str) -> dict[str, Any]:
+    content = message.content
+    raw: dict[str, Any] = {"body": body, "timestampMs": message.timestamp_ms}
+    if message.msgtype:
+        raw["msgtype"] = message.msgtype
+    if content.get("format") == "org.matrix.custom.html" and isinstance(
+        content.get("formatted_body"), str
+    ):
+        raw["formattedBody"] = content["formatted_body"]
+    mentions = content.get("m.mentions")
+    if isinstance(mentions, dict):
+        user_ids = mentions.get("user_ids")
+        raw["mentionedUserIds"] = (
+            [u for u in user_ids if isinstance(u, str)] if isinstance(user_ids, list) else []
+        )
+    return raw
 
 
 def build_notice(

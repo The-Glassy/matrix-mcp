@@ -37,6 +37,9 @@ class ListenerSettings:
     transcribe_timeout: float = 120.0
     transcribe_prompt_file: Path | None = None
     sync_timeout_ms: int = 30_000
+    # Also pass each message's own text, HTML and intentional mentions in its metadata (for a
+    # program host such as a command bot, which parses them; a model host reads the text block).
+    raw_content: bool = False
 
     @classmethod
     def from_env(cls) -> ListenerSettings:
@@ -60,4 +63,6 @@ class ListenerSettings:
             transcribe_model=env.get("MATRIX_MCPL_TRANSCRIBE_MODEL") or "whisper-1",
             transcribe_timeout=float(env.get("MATRIX_MCPL_TRANSCRIBE_TIMEOUT") or 120),
             transcribe_prompt_file=Path(prompt_file) if prompt_file else None,
+            raw_content=env.get("MATRIX_MCPL_RAW_CONTENT", "").strip().lower()
+            in {"1", "true", "yes"},
         )

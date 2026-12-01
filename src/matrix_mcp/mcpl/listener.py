@@ -431,7 +431,13 @@ class MatrixListener:
             encrypted=True,
             undecryptable=error,
         )
-        return build_message(room, incoming, self.me, bot_users=self.settings.bot_users)
+        return build_message(
+            room,
+            incoming,
+            self.me,
+            bot_users=self.settings.bot_users,
+            raw_content=self.settings.raw_content,
+        )
 
     def _name(self, room_id: str, user_id: str) -> str:
         room = self.client.rooms.get(room_id) if self.client else None
@@ -506,7 +512,13 @@ class MatrixListener:
         )
         self.last_incoming[room_id] = (event_id, incoming.thread_id, time.time())
         self.state.note_delivered(event_id)
-        return build_message(room, incoming, self.me, bot_users=self.settings.bot_users)
+        return build_message(
+            room,
+            incoming,
+            self.me,
+            bot_users=self.settings.bot_users,
+            raw_content=self.settings.raw_content,
+        )
 
     async def _reply_target(self, room_id: str, event_id: str) -> ReplyTarget:
         try:

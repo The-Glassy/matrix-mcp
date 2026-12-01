@@ -89,6 +89,46 @@ def test_group_message_is_ambient_unless_mentioned() -> None:
     assert {"chat:mention", "chat:addressed"} <= set(tagged["tags"])
 
 
+def test_raw_content_is_opt_in_and_carries_text_html_and_mentions() -> None:
+    content = {
+        "msgtype": "m.text",
+        "body": "Spawner: list",
+        "format": "org.matrix.custom.html",
+        "formatted_body": '<a href="https://matrix.to/#/@agent:example.org">Spawner</a>: list',
+        "m.mentions": {"user_ids": [ME.user_id, 7]},
+    }
+    plain = build_message(GROUP, message(body="Spawner: list", content=content), ME)
+    assert "body" not in plain["metadata"]
+    assert "mentionedUserIds" not in plain["metadata"]
+    raw = build_message(
+        GROUP, message(body="Spawner: list", content=content), ME, raw_content=True
+    )["metadata"]
+    assert raw["body"] == "Spawner: list"
+    assert raw["formattedBody"].startswith('<a href="https://matrix.to/#/@agent:example.org">')
+    assert raw["mentionedUserIds"] == [ME.user_id]
+    assert raw["msgtype"] == "m.text"
+    assert raw["timestampMs"] == 1_700_000_000_000
+    legacy = build_message(
+        GROUP, message(content={"msgtype": "m.text", "body": "hello"}), ME, raw_content=True
+    )["metadata"]
+    assert "mentionedUserIds" not in legacy
+    assert "formattedBody" not in legacy
+
+
+def test_raw_content_strips_the_reply_fallback() -> None:
+    reply = ReplyTarget(event_id="$parent", sender="@bob:example.org", sender_name="Bob")
+    body = "> <@bob:example.org> earlier\n\nSpawner: stop scout"
+    raw = build_message(GROUP, message(body=body, reply=reply), ME, raw_content=True)["metadata"]
+    assert raw["body"] == "Spawner: stop scout"
+
+
+def test_raw_content_setting_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MATRIX_MCPL_RAW_CONTENT", raising=False)
+    assert ListenerSettings.from_env().raw_content is False
+    monkeypatch.setenv("MATRIX_MCPL_RAW_CONTENT", "1")
+    assert ListenerSettings.from_env().raw_content is True
+
+
 def test_mentions_without_intentional_mentions_fall_back_to_names() -> None:
     assert mentions_me({}, "hey Agent, look", ME)
     assert mentions_me({}, "ping @agent:example.org", ME)
