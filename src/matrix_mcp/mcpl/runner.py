@@ -68,6 +68,26 @@ def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
     mcp.tool(matrix_save_media, annotations={"readOnlyHint": False, "destructiveHint": False})
 
 
+def restrict_tools(mcp: FastMCP, allowed: str | None) -> list[str]:
+    """MATRIX_MCP_TOOLS: a comma-separated allowlist of tool names; every other tool is removed.
+
+    Unset or empty keeps every tool. An allowlist (not a denylist) so that a tool added upstream
+    never appears silently. Returns the names removed.
+    """
+    names = {item.strip() for item in (allowed or "").split(",") if item.strip()}
+    if not names:
+        return []
+    present = [tool.name for tool in anyio.run(mcp.list_tools)]
+    unknown = names - set(present)
+    if unknown:
+        _LOGGER.warning("MATRIX_MCP_TOOLS names unknown tools: %s", ", ".join(sorted(unknown)))
+    removed = [name for name in present if name not in names]
+    for name in removed:
+        mcp.local_provider.remove_tool(name)
+    _LOGGER.info("tools restricted to %d of %d", len(present) - len(removed), len(present))
+    return removed
+
+
 async def _wait_for_config(timeout: float = CONFIG_WAIT_SECONDS) -> MatrixMCPConfig:
     """The credentials may be rendered by a secrets agent a little after the host starts us."""
     deadline = anyio.current_time() + timeout
@@ -123,5 +143,6 @@ def serve_stdio() -> None:
     configure_logging()
     mcp = create_mcp_server()
     register_save_media(mcp, ListenerSettings.from_env())
+    restrict_tools(mcp, os.environ.get("MATRIX_MCP_TOOLS"))
     connection, on_ready = build(mcp)
     anyio.run(run_fastmcp_stdio, mcp, connection, manifest(), on_ready)

@@ -554,3 +554,18 @@ async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
     connection.calls.clear()
     await listener._announce_updates()  # noqa: SLF001
     assert connection.calls == []
+
+
+def test_tool_allowlist_removes_every_other_tool(caplog: pytest.LogCaptureFixture) -> None:
+    from matrix_mcp.mcp_server import create_mcp_server  # noqa: PLC0415
+    from matrix_mcp.mcpl.runner import restrict_tools  # noqa: PLC0415
+
+    assert restrict_tools(create_mcp_server(), None) == []
+    assert restrict_tools(create_mcp_server(), " ") == []
+    mcp = create_mcp_server()
+    removed = restrict_tools(mcp, "matrix_send_message, matrix_read_room_recent,matrix_nonesuch")
+    left = sorted(tool.name for tool in anyio.run(mcp.list_tools))
+    assert left == ["matrix_read_room_recent", "matrix_send_message"]
+    assert "matrix_join_room" in removed
+    assert "matrix_invite_user" in removed
+    assert "unknown tools: matrix_nonesuch" in caplog.text
