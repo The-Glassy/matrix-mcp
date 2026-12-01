@@ -342,13 +342,18 @@ def auth_logout(
 @e2ee_app.command("setup")
 def e2ee_setup(
     config: Path | None = typer.Option(None, "--config", help="Config file to read"),
+    cross_sign: bool = typer.Option(
+        False,
+        "--cross-sign",
+        help="Also sign this device with the account's own cross-signing keys",
+    ),
 ) -> None:
     """Publish this device's encryption keys and show its fingerprint."""
     from matrix_mcp.e2ee import MatrixE2EE
 
     settings = _load_credentials(config)
     try:
-        status = asyncio.run(MatrixE2EE(settings).setup())
+        status = asyncio.run(MatrixE2EE(settings).setup(cross_sign=cross_sign))
     except RuntimeError as exc:
         typer.echo(f"End-to-end encryption is unavailable: {exc}", err=True)
         raise typer.Exit(1) from exc

@@ -28,7 +28,7 @@ class FakeE2EE:
         self.imported: tuple[Path, str] | None = None
         FakeE2EE.instances.append(self)
 
-    async def setup(self) -> E2EEStatus:
+    async def setup(self, *, cross_sign: bool = False) -> E2EEStatus:  # noqa: ARG002
         if FakeE2EE.failure is not None:
             raise E2EEUnavailableError(FakeE2EE.failure)
         assert self.config.device_id is not None

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from nio import JoinResponse, MegolmEvent, SyncResponse
 
+from matrix_mcp import history
 from matrix_mcp.e2ee import _decrypt_with, set_shared_session
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
@@ -221,8 +222,15 @@ class MatrixListener:
                     _LOGGER.info(
                         "room %s: more messages than one sync returns; older ones skipped", room_id
                     )
-            messages += await self._retry_pending()
         await self._handle_invites(response)
+        # Keys from a room key bundle (MSC4268) — a new device gets its bundle in its first
+        # sync — may unlock history and events waiting for them.
+        try:
+            await history.process_bundles(client, self.http)
+        except Exception:  # noqa: BLE001 - Retried after the next sync.
+            _LOGGER.warning("room key bundles could not be processed; retrying after the next sync")
+        if not baseline:
+            messages += await self._retry_pending()
         await self._handle_leaves(response)
         if messages:
             await self._deliver(messages)
@@ -362,6 +370,9 @@ class MatrixListener:
             if content.get("is_direct") is True:
                 self.state.direct_rooms.add(room_id)
             self.state.ignored_invites.pop(room_id, None)
+            store = history.store_of(client)
+            if store is not None:
+                store.note_invite(room_id, str(inviter))
             _LOGGER.info("joined %s, invited by %s", room_id, inviter)
 
     async def _handle_leaves(self, response: SyncResponse) -> None:
