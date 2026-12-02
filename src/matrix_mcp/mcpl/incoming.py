@@ -321,6 +321,20 @@ def _raw(message: Incoming, body: str) -> dict[str, Any]:
     return raw
 
 
+ADDRESS_TAGS = frozenset({"chat:addressed", "chat:mention", "chat:reply"})
+
+
+def quieted(message: dict[str, Any]) -> dict[str, Any]:
+    """The same message, delivered as context only: the bot-to-bot chain limit was reached."""
+    tags = [t for t in message.get("tags", []) if t not in ADDRESS_TAGS and t != "chat:ambient"]
+    metadata = {**message.get("metadata", {}), "isMention": False, "botChainPaused": True}
+    return {
+        **message,
+        "tags": [*tags, "chat:ambient", "chat:bot-chain-paused"],
+        "metadata": metadata,
+    }
+
+
 def build_notice(
     room: RoomInfo,
     *,

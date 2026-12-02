@@ -137,6 +137,8 @@ ignore = [
   "PLR0915", # one end-to-end scenario
 ]
 "tests/test_mcpl*.py" = [
+  "SLF001",  # the listener's chain counter is driven directly
+  "PT018",   # compound checks on one message read best together
   "ASYNC109", # the host double waits with explicit timeouts
   "ASYNC240", # small fixture files
   "PLR0915", # one end-to-end scenario
