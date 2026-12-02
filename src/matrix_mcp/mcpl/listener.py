@@ -441,8 +441,8 @@ class MatrixListener:
             result = _decrypt_with(client, room_id, raw)
             if result.error is None:
                 del self.pending[event_id]
-                built = await self._build(room_id, result.event, encrypted=True)
-                message = self._chain_quieted(room_id, str(raw.get("sender")), built)
+                fresh = await self._build(room_id, result.event, encrypted=True)
+                message = self._chain_quieted(room_id, str(raw.get("sender")), fresh)
             elif time.monotonic() - first_seen > UNDECRYPTABLE_GRACE_SECONDS:
                 del self.pending[event_id]
                 message = self._undecryptable(room_id, raw, result.error)
