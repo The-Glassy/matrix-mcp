@@ -89,6 +89,46 @@ def test_group_message_is_ambient_unless_mentioned() -> None:
     assert {"chat:mention", "chat:addressed"} <= set(tagged["tags"])
 
 
+def test_raw_content_is_opt_in_and_carries_text_html_and_mentions() -> None:
+    content = {
+        "msgtype": "m.text",
+        "body": "Spawner: list",
+        "format": "org.matrix.custom.html",
+        "formatted_body": '<a href="https://matrix.to/#/@agent:example.org">Spawner</a>: list',
+        "m.mentions": {"user_ids": [ME.user_id, 7]},
+    }
+    plain = build_message(GROUP, message(body="Spawner: list", content=content), ME)
+    assert "body" not in plain["metadata"]
+    assert "mentionedUserIds" not in plain["metadata"]
+    raw = build_message(
+        GROUP, message(body="Spawner: list", content=content), ME, raw_content=True
+    )["metadata"]
+    assert raw["body"] == "Spawner: list"
+    assert raw["formattedBody"].startswith('<a href="https://matrix.to/#/@agent:example.org">')
+    assert raw["mentionedUserIds"] == [ME.user_id]
+    assert raw["msgtype"] == "m.text"
+    assert raw["timestampMs"] == 1_700_000_000_000
+    legacy = build_message(
+        GROUP, message(content={"msgtype": "m.text", "body": "hello"}), ME, raw_content=True
+    )["metadata"]
+    assert "mentionedUserIds" not in legacy
+    assert "formattedBody" not in legacy
+
+
+def test_raw_content_strips_the_reply_fallback() -> None:
+    reply = ReplyTarget(event_id="$parent", sender="@bob:example.org", sender_name="Bob")
+    body = "> <@bob:example.org> earlier\n\nSpawner: stop scout"
+    raw = build_message(GROUP, message(body=body, reply=reply), ME, raw_content=True)["metadata"]
+    assert raw["body"] == "Spawner: stop scout"
+
+
+def test_raw_content_setting_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MATRIX_MCPL_RAW_CONTENT", raising=False)
+    assert ListenerSettings.from_env().raw_content is False
+    monkeypatch.setenv("MATRIX_MCPL_RAW_CONTENT", "1")
+    assert ListenerSettings.from_env().raw_content is True
+
+
 def test_mentions_without_intentional_mentions_fall_back_to_names() -> None:
     assert mentions_me({}, "hey Agent, look", ME)
     assert mentions_me({}, "ping @agent:example.org", ME)
@@ -238,15 +278,15 @@ def test_cross_signing_signatures_verify(tmp_path: Path) -> None:
     device = {"user_id": "@u:x", "device_id": "D", "keys": {}, "unsigned": {"a": 1}}
     signed = crosssign.sign_json(device, "@u:x", key)
     [(key_id, signature)] = signed["signatures"]["@u:x"].items()
-    assert key_id == f"ed25519:{crosssign._public(key)}"  # noqa: SLF001
+    assert key_id == f"ed25519:{crosssign._public(key)}"
     canonical = Api.to_canonical_json({"user_id": "@u:x", "device_id": "D", "keys": {}})
-    key.public_key().verify(crosssign._unb64(signature), canonical.encode())  # noqa: SLF001
+    key.public_key().verify(crosssign._unb64(signature), canonical.encode())
     store = tmp_path / "e2ee-x"
-    created = crosssign._create(crosssign.keys_path(store))  # noqa: SLF001
+    created = crosssign._create(crosssign.keys_path(store))
     assert stat.S_IMODE(crosssign.keys_path(store).stat().st_mode) == 0o600
-    loaded = crosssign._load(crosssign.keys_path(store))  # noqa: SLF001
+    loaded = crosssign._load(crosssign.keys_path(store))
     assert loaded is not None
-    assert crosssign._public(loaded["master"]) == crosssign._public(created["master"])  # noqa: SLF001
+    assert crosssign._public(loaded["master"]) == crosssign._public(created["master"])
 
 
 def _ogg_page(granule: int, payload: bytes) -> bytes:
@@ -431,9 +471,9 @@ async def test_undecryptable_events_are_delivered_after_the_grace(
         listener_module, "_decrypt_with", lambda *_: DecryptedEvent(raw, "missing room key")
     )
     listener.pending["$sealed"] = (DM.room_id, raw, time.monotonic())
-    assert await listener._retry_pending() == []  # noqa: SLF001
+    assert await listener._retry_pending() == []
     listener.pending["$sealed"] = (DM.room_id, raw, time.monotonic() - 3600)
-    [sealed] = await listener._retry_pending()  # noqa: SLF001
+    [sealed] = await listener._retry_pending()
     assert "missing room key" in text(sealed)
     assert listener.pending == {}
 
@@ -447,9 +487,9 @@ async def test_listener_waits_for_the_config_file(
     monkeypatch.setenv("MATRIX_MCP_CONFIG", str(config))
     monkeypatch.setattr("anyio.sleep", lambda _s: asyncio.sleep(0))
     with pytest.raises(OSError, match=r"config\.json"):
-        await runner._wait_for_config(timeout=0)  # noqa: SLF001
+        await runner._wait_for_config(timeout=0)
     config.write_text(json.dumps({"homeserver": "http://127.0.0.1:9", "user_id": "@u:x"}))
-    loaded = await runner._wait_for_config(timeout=1)  # noqa: SLF001
+    loaded = await runner._wait_for_config(timeout=1)
     assert loaded.user_id == "@u:x"
 
 
@@ -480,8 +520,8 @@ async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
     team.add_member(ME.user_id, "Agent", None)
     team.name = "Team"
     client = type("C", (), {"rooms": {started.room_id: started, team.room_id: team}})()
-    listener._refresh_rooms({started.room_id, team.room_id}, cast("Any", client))  # noqa: SLF001
-    await listener._register_all()  # noqa: SLF001
+    listener._refresh_rooms({started.room_id, team.room_id}, cast("Any", client))
+    await listener._register_all()
     assert listener.announced[channel_id(started.room_id)]["metadata"]["kind"] == "room"
 
     # The agent started a chat with Alice: the account's m.direct map lists it.
@@ -496,14 +536,14 @@ async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
             ]
         },
     )()
-    changed = listener._note_direct_rooms(cast("Any", response))  # noqa: SLF001
+    changed = listener._note_direct_rooms(cast("Any", response))
     assert changed == {started.room_id}
-    assert listener._note_direct_rooms(cast("Any", response)) == set()  # noqa: SLF001
+    assert listener._note_direct_rooms(cast("Any", response)) == set()
     started.add_member("@alice:example.org", "Alice", None)
     team.name = "Team notes"
-    listener._refresh_rooms(changed | {team.room_id}, cast("Any", client))  # noqa: SLF001
+    listener._refresh_rooms(changed | {team.room_id}, cast("Any", client))
     connection.calls.clear()
-    await listener._announce_updates()  # noqa: SLF001
+    await listener._announce_updates()
     [(method, params)] = connection.calls
     assert method == "channels/changed"
     updated = {c["id"]: c for c in params["updated"]}
@@ -512,5 +552,83 @@ async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
     assert updated[channel_id(team.room_id)]["label"] == "Team notes"
     # Nothing changed since: nothing is sent.
     connection.calls.clear()
-    await listener._announce_updates()  # noqa: SLF001
+    await listener._announce_updates()
     assert connection.calls == []
+
+
+def test_tool_allowlist_removes_every_other_tool(caplog: pytest.LogCaptureFixture) -> None:
+    from matrix_mcp.mcp_server import create_mcp_server  # noqa: PLC0415
+    from matrix_mcp.mcpl.runner import restrict_tools  # noqa: PLC0415
+
+    assert restrict_tools(create_mcp_server(), None) == []
+    assert restrict_tools(create_mcp_server(), " ") == []
+    mcp = create_mcp_server()
+    removed = restrict_tools(mcp, "matrix_send_message, matrix_read_room_recent,matrix_nonesuch")
+    left = sorted(tool.name for tool in anyio.run(mcp.list_tools))
+    assert left == ["matrix_read_room_recent", "matrix_send_message"]
+    assert "matrix_join_room" in removed
+    assert "matrix_invite_user" in removed
+    assert "unknown tools: matrix_nonesuch" in caplog.text
+
+
+def test_bot_to_bot_chain_goes_quiet_after_the_limit_until_a_person_writes(
+    tmp_path: Path,
+) -> None:
+    from matrix_mcp.config import MatrixMCPConfig  # noqa: PLC0415
+    from matrix_mcp.mcpl.incoming import quieted  # noqa: PLC0415
+
+    class _Crypto:
+        store_path = tmp_path / "e2ee-x"
+
+    config = MatrixMCPConfig(
+        homeserver="http://127.0.0.1:9", user_id=ME.user_id, device_id="D", access_token="t"
+    )
+    settings = ListenerSettings(bot_users=re.compile(r"@cc-.*:example\.org"), bot_chain_limit=2)
+    listener = MatrixListener(
+        config, settings, cast("Any", _FakeConnection()), Grant(), cast("Any", _Crypto())
+    )
+    addressed = build_message(
+        GROUP,
+        message(
+            sender="@cc-b:example.org",
+            content={"body": "hi", "m.mentions": {"user_ids": [ME.user_id]}},
+        ),
+        ME,
+    )
+    assert "chat:addressed" in addressed["tags"]
+    seen = []
+    for sender in ("@cc-b:example.org", ME.user_id, "@cc-b:example.org", "@cc-b:example.org"):
+        listener._count_chain(GROUP.room_id, sender)
+        seen.append(listener._chain_quieted(GROUP.room_id, sender, addressed))
+    assert [m is addressed for m in seen] == [True, True, False, False], (
+        "the 3rd bot message in a row is quiet"
+    )
+    assert "chat:addressed" not in seen[2]["tags"] and "chat:ambient" in seen[2]["tags"]
+    assert "chat:bot-chain-paused" in seen[2]["tags"] and seen[2]["metadata"]["isMention"] is False
+    person = build_message(GROUP, message(sender="@mk:example.org"), ME)
+    listener._count_chain(GROUP.room_id, "@mk:example.org")
+    assert listener._chain_quieted(GROUP.room_id, "@mk:example.org", person) is person
+    listener._count_chain(GROUP.room_id, "@cc-b:example.org")
+    assert listener._chain_quieted(GROUP.room_id, "@cc-b:example.org", addressed) is addressed, (
+        "a person reset it"
+    )
+    off = MatrixListener(
+        config,
+        ListenerSettings(bot_users=settings.bot_users),
+        cast("Any", _FakeConnection()),
+        Grant(),
+        cast("Any", _Crypto()),
+    )
+    for _ in range(50):
+        off._count_chain(GROUP.room_id, "@cc-b:example.org")
+    assert off._chain_quieted(GROUP.room_id, "@cc-b:example.org", addressed) is addressed, (
+        "no limit configured"
+    )
+    assert quieted(quieted(addressed))["tags"].count("chat:ambient") == 1
+
+
+def test_bot_chain_limit_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MATRIX_MCPL_BOT_CHAIN_LIMIT", "30")
+    assert ListenerSettings.from_env().bot_chain_limit == 30
+    monkeypatch.delenv("MATRIX_MCPL_BOT_CHAIN_LIMIT")
+    assert ListenerSettings.from_env().bot_chain_limit == 0

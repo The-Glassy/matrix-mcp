@@ -68,6 +68,60 @@ def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
     mcp.tool(matrix_save_media, annotations={"readOnlyHint": False, "destructiveHint": False})
 
 
+def register_share_history(mcp: FastMCP) -> None:
+    """matrix_share_room_history (MSC4268), only where MATRIX_MCP_SHARE_HISTORY_TO is set."""
+    from matrix_mcp import history  # noqa: PLC0415
+    from matrix_mcp.e2ee import MatrixE2EE, shared_session  # noqa: PLC0415
+    from matrix_mcp.matrix_http import MatrixHTTP  # noqa: PLC0415
+
+    if history.share_recipients() is None:
+        return
+
+    async def matrix_share_room_history(
+        room_id: str, user_id: str, device_ids: list[str]
+    ) -> dict[str, Any]:
+        """Share the room's earlier messages with new member devices (an encrypted key bundle).
+
+        Only keys whose senders shared history, only while the room's history is shared, only
+        to the given devices if they are cross-signed by their owner, and only for users this
+        server may share with (MATRIX_MCP_SHARE_HISTORY_TO).
+        """
+        config = MatrixMCPConfig.load()
+        http = MatrixHTTP(config)
+        owner = shared_session()
+        crypto = owner or MatrixE2EE(config)
+        try:
+            client = await crypto.session()
+            return await history.share_history(client, http, room_id, user_id, device_ids)
+        finally:
+            if owner is None:
+                await crypto.aclose()
+
+    mcp.tool(
+        matrix_share_room_history, annotations={"readOnlyHint": False, "destructiveHint": False}
+    )
+
+
+def restrict_tools(mcp: FastMCP, allowed: str | None) -> list[str]:
+    """MATRIX_MCP_TOOLS: a comma-separated allowlist of tool names; every other tool is removed.
+
+    Unset or empty keeps every tool. An allowlist (not a denylist) so that a tool added upstream
+    never appears silently. Returns the names removed.
+    """
+    names = {item.strip() for item in (allowed or "").split(",") if item.strip()}
+    if not names:
+        return []
+    present = [tool.name for tool in anyio.run(mcp.list_tools)]
+    unknown = names - set(present)
+    if unknown:
+        _LOGGER.warning("MATRIX_MCP_TOOLS names unknown tools: %s", ", ".join(sorted(unknown)))
+    removed = [name for name in present if name not in names]
+    for name in removed:
+        mcp.local_provider.remove_tool(name)
+    _LOGGER.info("tools restricted to %d of %d", len(present) - len(removed), len(present))
+    return removed
+
+
 async def _wait_for_config(timeout: float = CONFIG_WAIT_SECONDS) -> MatrixMCPConfig:
     """The credentials may be rendered by a secrets agent a little after the host starts us."""
     deadline = anyio.current_time() + timeout
@@ -123,5 +177,7 @@ def serve_stdio() -> None:
     configure_logging()
     mcp = create_mcp_server()
     register_save_media(mcp, ListenerSettings.from_env())
+    register_share_history(mcp)
+    restrict_tools(mcp, os.environ.get("MATRIX_MCP_TOOLS"))
     connection, on_ready = build(mcp)
     anyio.run(run_fastmcp_stdio, mcp, connection, manifest(), on_ready)

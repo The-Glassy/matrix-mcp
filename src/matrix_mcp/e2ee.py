@@ -34,6 +34,7 @@ from nio.exceptions import EncryptionError
 from nio.rooms import MatrixRoom
 from peewee import PeeweeException
 
+from matrix_mcp import history
 from matrix_mcp.config import data_directory, default_config_path
 from matrix_mcp.http_headers import resolve_http_headers
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id, uncached_sync_filter
@@ -146,10 +147,14 @@ class MatrixE2EE:
     def store_path(self) -> Path:
         return self._store_path or e2ee_store_path(self._config)
 
-    async def setup(self) -> E2EEStatus:
-        """Publish this device's keys and catch up on room keys."""
+    async def setup(self, *, cross_sign: bool = False) -> E2EEStatus:
+        """Publish this device's keys and catch up on room keys (and cross-sign the device)."""
         try:
             client = await self._session()
+            if cross_sign:
+                from matrix_mcp.mcpl import crosssign  # noqa: PLC0415
+
+                await crosssign.ensure(client, self._http, self.store_path)
             return E2EEStatus(
                 device_id=self._device_id,
                 fingerprint=_olm(client).account.identity_keys["ed25519"],
@@ -204,6 +209,8 @@ class MatrixE2EE:
         if not isinstance(keys, KeysQueryResponse):
             msg = f"Matrix keys query failed: {keys}"
             raise RuntimeError(msg)  # noqa: TRY004 - Upstream error response.
+        # Flag the room key by the room's history visibility (rotating it if that changed).
+        await history.prepare_outbound(client, self._http, room_id)
         if olm.should_share_group_session(room_id):
             shared = await client.share_group_session(room_id, ignore_unverified_devices=True)
             if not isinstance(shared, ShareGroupSessionResponse):
@@ -312,6 +319,7 @@ class MatrixE2EE:
                 await _catch_up(client)
                 await _upload_keys(client)
                 await _send_queued_to_device(client)
+                await history.process_bundles(client, self._http)
         except BaseException as exc:
             await _release(client, file_lock)
             if isinstance(exc, E2EEUnavailableError) or not isinstance(exc, Exception):
@@ -401,6 +409,8 @@ class MatrixE2EE:
         if client.olm is None:
             msg = "End-to-end encryption support is not installed"
             raise E2EEUnavailableError(msg)
+        # Encrypted history sharing (MSC4268): flags, our own flagged room keys, key bundles.
+        history.install(client, history.HistoryStore(path))
         return client
 
 

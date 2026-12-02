@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from nio import JoinResponse, MegolmEvent, SyncResponse
 
+from matrix_mcp import history
 from matrix_mcp.e2ee import _decrypt_with, set_shared_session
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
@@ -35,6 +36,7 @@ from matrix_mcp.mcpl.incoming import (
     build_notice,
     channel_id,
     descriptor,
+    quieted,
     snippet,
 )
 from matrix_mcp.mcpl.policy import INCOMING, REGISTER
@@ -136,6 +138,8 @@ class MatrixListener:
         # Undecryptable events waiting for their room key: event_id -> (room, raw, first seen).
         self.pending: dict[str, tuple[str, dict[str, Any], float]] = {}
         self.last_incoming: dict[str, tuple[str, str | None, float]] = {}
+        # Consecutive messages from bots (or us) per room since a person last wrote.
+        self.bot_chain: dict[str, int] = {}
         self.ready = asyncio.Event()
 
     # -- lifecycle --------------------------------------------------------------------------
@@ -221,8 +225,15 @@ class MatrixListener:
                     _LOGGER.info(
                         "room %s: more messages than one sync returns; older ones skipped", room_id
                     )
-            messages += await self._retry_pending()
         await self._handle_invites(response)
+        # Keys from a room key bundle (MSC4268) — a new device gets its bundle in its first
+        # sync — may unlock history and events waiting for them.
+        try:
+            await history.process_bundles(client, self.http)
+        except Exception:  # noqa: BLE001 - Retried after the next sync.
+            _LOGGER.warning("room key bundles could not be processed; retrying after the next sync")
+        if not baseline:
+            messages += await self._retry_pending()
         await self._handle_leaves(response)
         if messages:
             await self._deliver(messages)
@@ -362,6 +373,9 @@ class MatrixListener:
             if content.get("is_direct") is True:
                 self.state.direct_rooms.add(room_id)
             self.state.ignored_invites.pop(room_id, None)
+            store = history.store_of(client)
+            if store is not None:
+                store.note_invite(room_id, str(inviter))
             _LOGGER.info("joined %s, invited by %s", room_id, inviter)
 
     async def _handle_leaves(self, response: SyncResponse) -> None:
@@ -383,6 +397,11 @@ class MatrixListener:
             return None
         event_id = source["event_id"]
         sender = source.get("sender")
+        if source.get("type") in {
+            "m.room.message",
+            "m.room.encrypted",
+        } and not self.state.was_delivered(event_id):
+            self._count_chain(room_id, str(sender))
         if sender == self.me.user_id:
             self.state.note_own(event_id)
             return None
@@ -391,9 +410,28 @@ class MatrixListener:
         if isinstance(event, MegolmEvent):
             self.pending.setdefault(event_id, (room_id, source, time.monotonic()))
             return None
-        return await self._build(
+        built = await self._build(
             room_id, source, encrypted=bool(getattr(event, "decrypted", False))
         )
+        return self._chain_quieted(room_id, str(sender), built)
+
+    def _is_bot(self, user_id: str) -> bool:
+        bots = self.settings.bot_users
+        return user_id == self.me.user_id or bool(bots and bots.fullmatch(user_id))
+
+    def _count_chain(self, room_id: str, sender: str) -> None:
+        self.bot_chain[room_id] = self.bot_chain.get(room_id, 0) + 1 if self._is_bot(sender) else 0
+
+    def _chain_quieted(
+        self, room_id: str, sender: str, message: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Past the bot-to-bot limit a bot's message no longer wakes us; a person resets it."""
+        limit = self.settings.bot_chain_limit
+        if message is None or not limit or not self._is_bot(sender):
+            return message
+        if self.bot_chain.get(room_id, 0) <= limit:
+            return message
+        return quieted(message)
 
     async def _retry_pending(self) -> list[dict[str, Any]]:
         client = self.client
@@ -403,7 +441,8 @@ class MatrixListener:
             result = _decrypt_with(client, room_id, raw)
             if result.error is None:
                 del self.pending[event_id]
-                message = await self._build(room_id, result.event, encrypted=True)
+                fresh = await self._build(room_id, result.event, encrypted=True)
+                message = self._chain_quieted(room_id, str(raw.get("sender")), fresh)
             elif time.monotonic() - first_seen > UNDECRYPTABLE_GRACE_SECONDS:
                 del self.pending[event_id]
                 message = self._undecryptable(room_id, raw, result.error)
@@ -431,7 +470,13 @@ class MatrixListener:
             encrypted=True,
             undecryptable=error,
         )
-        return build_message(room, incoming, self.me, bot_users=self.settings.bot_users)
+        return build_message(
+            room,
+            incoming,
+            self.me,
+            bot_users=self.settings.bot_users,
+            raw_content=self.settings.raw_content,
+        )
 
     def _name(self, room_id: str, user_id: str) -> str:
         room = self.client.rooms.get(room_id) if self.client else None
@@ -506,7 +551,13 @@ class MatrixListener:
         )
         self.last_incoming[room_id] = (event_id, incoming.thread_id, time.time())
         self.state.note_delivered(event_id)
-        return build_message(room, incoming, self.me, bot_users=self.settings.bot_users)
+        return build_message(
+            room,
+            incoming,
+            self.me,
+            bot_users=self.settings.bot_users,
+            raw_content=self.settings.raw_content,
+        )
 
     async def _reply_target(self, room_id: str, event_id: str) -> ReplyTarget:
         try:
